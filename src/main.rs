@@ -3,7 +3,10 @@
 
 mod cli;
 mod config;
+mod exec;
 mod json;
+mod probe;
+mod state;
 
 use std::process::ExitCode;
 

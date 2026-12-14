@@ -195,9 +195,7 @@ mod tests {
 
     // Builds a bare repository with one commit on main, using git itself.
     fn make_repo(name: &str) -> std::path::PathBuf {
-        let base = std::env::temp_dir().join(format!("hooksd-probe-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("base");
+        let base = crate::testutil::scratch(&format!("probe-{}", name));
         let bare = base.join("remote.git");
         let work = base.join("work");
         run(&base, &["git", "init", "-q", "--bare", bare.to_str().expect("utf8")]);

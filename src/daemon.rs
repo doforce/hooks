@@ -1,0 +1,650 @@
+// The scheduling core: one cycle per job, which probe, compare, run, and record.
+//
+// A cycle is a plain function of a job plus its stored state, so it can be tested
+// without a daemon, threads, or timers.
+
+use crate::config::{Config, Job, Sync};
+use crate::events::EventLog;
+use crate::exec::{Outcome, Runner};
+use crate::json::Json;
+use crate::probe::{self, Probe};
+use crate::state::{now, JobState, Store};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// A sleeping job wakes this often to look at the stop flag.
+const SLEEP_SLICE: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    // The tip is what we last processed.
+    Unchanged,
+    // A run happened.
+    Ran(Outcome),
+    // The tip moved but commands were not started.
+    Skipped,
+    // Enough failures for this tip. No more attempts.
+    GaveUp,
+    // The branch is not on the remote.
+    Gone,
+    // The remote could not be read.
+    ProbeError(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cycle {
+    pub action: Action,
+    pub sha: Option<String>,
+    // How long to wait before the next cycle for this job.
+    pub next_wait: Duration,
+}
+
+impl Cycle {
+    fn new(action: Action, sha: Option<String>, next_wait: Duration) -> Cycle {
+        Cycle { action, sha, next_wait }
+    }
+}
+
+pub struct Engine {
+    store: Store,
+    runner: Runner,
+    events: EventLog,
+    log_dir: PathBuf,
+    verbose: bool,
+    stop: Arc<AtomicBool>,
+}
+
+impl Engine {
+    pub fn new(config: &Config, interrupted: Arc<AtomicBool>, verbose: bool) -> std::io::Result<Engine> {
+        let store = Store::new(&config.state_dir);
+        store.ensure()?;
+        let events = EventLog::new(&config.state_dir);
+        events.ensure()?;
+        let runner = Runner::new(&config.state_dir, interrupted.clone())?;
+        Ok(Engine {
+            store,
+            runner,
+            events,
+            log_dir: config.log_dir.clone(),
+            verbose,
+            stop: interrupted,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_bare(config: &Config) -> Engine {
+        let store = Store::new(&config.state_dir);
+        let _ = store.ensure();
+        let stop = Arc::new(AtomicBool::new(false));
+        Engine {
+            store,
+            runner: Runner::new(&config.state_dir, stop.clone()).expect("runner"),
+            events: EventLog::new(&config.state_dir),
+            log_dir: config.log_dir.clone(),
+            verbose: true,
+            stop,
+        }
+    }
+
+    // The flag that stops every loop, shared with the signal handler.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
+
+    // Anything a dead daemon left running gets killed before we start.
+    pub fn reap(&self) {
+        self.runner.reap_stale();
+    }
+
+    pub fn cycle(&self, job: &Job) -> Cycle {
+        let poll = job.poll;
+        let retry = job.retry;
+        let mut state = self.store.load(&job.id);
+
+        let sha = match probe::branch(&job.url, &job.refname()) {
+            Probe::Sha(sha) => sha,
+            Probe::Gone => {
+                self.record(job, &state, Event::new("branch_gone").detail(&job.refname()));
+                return Cycle::new(Action::Gone, None, poll);
+            }
+            Probe::Err(message) => {
+                self.record(job, &state, Event::new("probe_error").detail(&message));
+                return Cycle::new(Action::ProbeError(message), None, retry.min(poll));
+            }
+        };
+
+        if state.acked.as_deref() == Some(sha.as_str()) {
+            return Cycle::new(Action::Unchanged, Some(sha), poll);
+        }
+
+        state.note_tip(&sha);
+        if state.exhausted(job.max_attempts) {
+            // Already reported when the limit was reached. Say nothing more until
+            // the branch moves, which resets the count above.
+            let _ = self.store.save(&job.id, &state);
+            return Cycle::new(Action::GaveUp, Some(sha), poll);
+        }
+
+        // Fast-forward the working directory before running, when asked to.
+        if let Sync::Checkout { clean } = job.sync {
+            match crate::checkout::update(job, &sha, clean) {
+                Ok(()) => self.record(job, &state, Event::new("checkout").sha(&sha)),
+                Err(message) => {
+                    state.attempts += 1;
+                    let given_up = state.attempts >= job.max_attempts;
+                    let _ = self.store.save(&job.id, &state);
+                    self.record(
+                        job,
+                        &state,
+                        Event::new("checkout_failed").sha(&sha).detail(&message),
+                    );
+                    if given_up {
+                        self.record(job, &state, Event::new("gave_up").sha(&sha).detail(&message));
+                        return Cycle::new(Action::GaveUp, Some(sha), poll);
+                    }
+                    return Cycle::new(Action::Skipped, Some(sha), retry);
+                }
+            }
+        }
+
+        let report = match self.runner.run(job, &sha, &self.log_dir) {
+            Ok(report) => report,
+            Err(e) => {
+                let message = format!("cannot start the run: {}", e);
+                self.record(job, &state, Event::new("run_failed").sha(&sha).detail(&message));
+                return Cycle::new(Action::ProbeError(message), Some(sha), retry);
+            }
+        };
+
+        let log_path = report.log.display().to_string();
+        match &report.outcome {
+            Outcome::Success { duration } => {
+                state.acked = Some(sha.clone());
+                state.attempts = 0;
+                state.failed_sha = Some(sha.clone());
+                let _ = self.store.save(&job.id, &state);
+                self.record(
+                    job,
+                    &state,
+                    Event::new("success").sha(&sha).log(&log_path).timing(*duration),
+                );
+                Cycle::new(Action::Ran(Outcome::Success { duration: *duration }), Some(sha), poll)
+            }
+            Outcome::Interrupted => {
+                // Shutdown in the middle of a run. Do not count it against the job.
+                Cycle::new(Action::Skipped, Some(sha), poll)
+            }
+            other => {
+                state.attempts += 1;
+                let given_up = state.attempts >= job.max_attempts;
+                let _ = self.store.save(&job.id, &state);
+                let event = if matches!(other, Outcome::TimedOut { .. }) { "timeout" } else { "failure" };
+                let code = match other {
+                    Outcome::Failed { code, .. } => *code,
+                    _ => None,
+                };
+                let duration = match other {
+                    Outcome::Failed { duration, .. } | Outcome::TimedOut { duration } => Some(*duration),
+                    _ => None,
+                };
+                let mut record = Event::new(event).sha(&sha).log(&log_path).code(code);
+                if let Some(duration) = duration {
+                    record = record.timing(duration);
+                }
+                self.record(job, &state, record);
+                if given_up {
+                    let detail = format!(
+                        "{} attempts failed for {}, not retrying until it moves",
+                        state.attempts,
+                        &sha[..short_len(&sha)]
+                    );
+                    self.record(job, &state, Event::new("gave_up").sha(&sha).detail(&detail));
+                    Cycle::new(Action::GaveUp, Some(sha), poll)
+                } else {
+                    Cycle::new(Action::Ran(other.clone()), Some(sha), retry)
+                }
+            }
+        }
+    }
+
+    // Records are built field by field, so each call site states only what it knows.
+    fn record(&self, job: &Job, state: &JobState, event: Event<'_>) {
+        let mut fields = vec![
+            ("ts".to_string(), Json::Num(now() as f64)),
+            ("job".to_string(), Json::Str(job.id.clone())),
+            ("event".to_string(), Json::Str(event.name.to_string())),
+            ("attempt".to_string(), Json::Num(state.attempts as f64)),
+            ("max_attempts".to_string(), Json::Num(job.max_attempts as f64)),
+        ];
+        let mut push_str = |key: &str, value: Option<&str>| {
+            if let Some(value) = value {
+                fields.push((key.to_string(), Json::Str(value.to_string())));
+            }
+        };
+        push_str("sha", event.sha);
+        push_str("prev", state.acked.as_deref());
+        push_str("log", event.log);
+        push_str("detail", event.detail);
+        if let Some(ms) = event.duration_ms {
+            fields.push(("duration_ms".to_string(), Json::Num(ms as f64)));
+        }
+        if let Some(code) = event.code {
+            fields.push(("code".to_string(), Json::Num(code as f64)));
+        }
+        let record = Json::Obj(fields);
+        if self.verbose {
+            let mut line = String::new();
+            crate::json::write(&record, &mut line);
+            eprintln!("{}", line);
+        }
+        if let Err(e) = self.events.append(&record) {
+            eprintln!("hooksd: {}: cannot write the event log: {}", job.id, e);
+        }
+    }
+}
+
+// What happened, named once so the log field set is easy to read.
+#[derive(Debug, Clone)]
+pub struct Event<'a> {
+    pub name: &'a str,
+    pub sha: Option<&'a str>,
+    pub log: Option<&'a str>,
+    pub detail: Option<&'a str>,
+    pub duration_ms: Option<u128>,
+    pub code: Option<i32>,
+}
+
+impl<'a> Event<'a> {
+    pub fn new(name: &'a str) -> Event<'a> {
+        Event { name, sha: None, log: None, detail: None, duration_ms: None, code: None }
+    }
+
+    pub fn sha(mut self, sha: &'a str) -> Event<'a> {
+        self.sha = Some(sha);
+        self
+    }
+
+    pub fn log(mut self, log: &'a str) -> Event<'a> {
+        self.log = Some(log);
+        self
+    }
+
+    pub fn detail(mut self, detail: &'a str) -> Event<'a> {
+        self.detail = Some(detail);
+        self
+    }
+
+    pub fn timing(mut self, duration: std::time::Duration) -> Event<'a> {
+        self.duration_ms = Some(duration.as_millis());
+        self
+    }
+
+    pub fn code(mut self, code: Option<i32>) -> Event<'a> {
+        self.code = code;
+        self
+    }
+}
+
+fn short_len(sha: &str) -> usize {
+    if sha.len() >= 8 {
+        8
+    } else {
+        sha.len()
+    }
+}
+
+// One job's loop. The receiver is both the timer and the webhook channel: a
+// message means "look now", a timeout means "the poll interval elapsed".
+pub fn job_loop(job: Job, engine: Arc<Engine>, wake: mpsc::Receiver<()>) {
+    let stop = engine.stop_flag();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let cycle = engine.cycle(&job);
+        let mut wait = cycle.next_wait;
+        // Polling a job that has given up cannot change anything quickly, but a
+        // branch that moves must still be noticed, so keep a slow poll.
+        if cycle.action == Action::GaveUp {
+            wait = wait.max(job.retry);
+        }
+        let deadline = Instant::now() + wait;
+        // Wait for a hint or the deadline, in slices so a stop signal is noticed
+        // even when the poll interval is long.
+        while Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(SLEEP_SLICE);
+            match wake.recv_timeout(slice) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(SLEEP_SLICE),
+            }
+        }
+    }
+}
+
+// Shared table of wake channels, so the webhook thread can nudge a job.
+pub type WakeTable = Arc<Mutex<Vec<(String, mpsc::Sender<()>)>>>;
+
+pub fn wake(table: &WakeTable, id: &str) -> bool {
+    let senders = table.lock().expect("wake table");
+    for (job_id, sender) in senders.iter() {
+        if job_id == id {
+            return sender.send(()).is_ok();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Sync;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    struct Fixture {
+        base: PathBuf,
+        remote: PathBuf,
+        work: PathBuf,
+        marker: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Fixture {
+            let base = crate::testutil::scratch(&format!("cycle-{}", name));
+            let remote = base.join("remote.git");
+            let work = base.join("work");
+            let marker = base.join("runs.txt");
+            git(&base, &["init", "-q", "--bare", path(&remote)]);
+            git(&base, &["init", "-q", "-b", "main", path(&work)]);
+            let mut fixture = Fixture { base, remote, work, marker };
+            fixture.commit("first");
+            fixture.push();
+            fixture
+        }
+
+        fn commit(&mut self, message: &str) {
+            fs::write(self.work.join("a.txt"), format!("{}\n", message)).expect("write");
+            git(&self.work, &["add", "."]);
+            git(&self.work, &["commit", "-qm", message]);
+        }
+
+        fn push(&self) {
+            git(&self.work, &["push", "-q", path(&self.remote), "main"]);
+        }
+
+        fn job(&self, commands: &[&str], max_attempts: u32) -> Job {
+            Job {
+                id: "t".to_string(),
+                url: path(&self.remote).to_string(),
+                branch: "main".to_string(),
+                dir: self.base.clone(),
+                sync: Sync::Run,
+                commands: commands.iter().map(|c| c.to_string()).collect(),
+                poll: Duration::from_secs(5),
+                timeout: Duration::from_secs(30),
+                retry: Duration::from_secs(1),
+                max_attempts,
+            }
+        }
+
+        fn config(&self) -> Config {
+            Config {
+                state_dir: self.base.join("state"),
+                log_dir: self.base.join("logs"),
+                jobs: vec![],
+            }
+        }
+
+        fn engine(&self) -> Engine {
+            let mut config = self.config();
+            std::fs::create_dir_all(&config.state_dir).expect("state dir");
+            // Point the run at the fixture so commands can count their calls.
+            let marker = self.marker.display().to_string();
+            config.jobs.push(self.job(&[&format!("echo run >> {}", marker)], 3));
+            Engine::new_bare(&config)
+        }
+
+        fn run_count(&self) -> usize {
+            fs::read_to_string(&self.marker)
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn events(&self) -> Vec<Json> {
+            let dir = self.base.join("state");
+            let mut out = Vec::new();
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    for line in fs::read_to_string(&path).expect("read").lines() {
+                        if let Ok(value) = crate::json::parse(line) {
+                            out.push(value);
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        fn event_names(&self) -> Vec<String> {
+            self.events()
+                .iter()
+                .filter_map(|e| e.get("event").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .collect()
+        }
+    }
+
+    fn path(p: &Path) -> &str {
+        p.to_str().expect("utf8")
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    #[test]
+    fn the_first_cycle_runs_and_records_the_commit() {
+        let fixture = Fixture::new("first");
+        let engine = fixture.engine();
+        let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        let cycle = engine.cycle(&job);
+        assert!(matches!(cycle.action, Action::Ran(Outcome::Success { .. })), "{:?}", cycle.action);
+        assert_eq!(fixture.run_count(), 1);
+        assert!(fixture.event_names().contains(&"success".to_string()));
+        let state = Store::new(&fixture.base.join("state")).load("t");
+        assert!(state.acked.is_some(), "the commit should be recorded as done");
+    }
+
+    #[test]
+    fn a_second_cycle_does_nothing() {
+        let fixture = Fixture::new("second");
+        let engine = fixture.engine();
+        let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        engine.cycle(&job);
+        let cycle = engine.cycle(&job);
+        assert_eq!(cycle.action, Action::Unchanged);
+        assert_eq!(fixture.run_count(), 1, "commands must not run twice");
+    }
+
+    #[test]
+    fn a_new_commit_runs_again() {
+        let mut fixture = Fixture::new("moves");
+        let engine = fixture.engine();
+        let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        engine.cycle(&job);
+        fixture.commit("second");
+        fixture.push();
+        let cycle = engine.cycle(&job);
+        assert!(matches!(cycle.action, Action::Ran(Outcome::Success { .. })), "{:?}", cycle.action);
+        assert_eq!(fixture.run_count(), 2);
+    }
+
+    #[test]
+    fn stdout_errors_are_named_after_the_job() {
+        let fixture = Fixture::new("logname");
+        let engine = fixture.engine();
+        let job = fixture.job(&["echo hello"], 3);
+        engine.cycle(&job);
+        let logs: Vec<String> = fs::read_dir(fixture.base.join("logs"))
+            .expect("logs")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].starts_with("t-"), "{:?}", logs);
+        let text = fs::read_to_string(fixture.base.join("logs").join(&logs[0])).expect("read");
+        assert!(text.contains("hello"));
+    }
+
+    #[test]
+    fn a_failure_is_retried_and_counted() {
+        let fixture = Fixture::new("retry");
+        let engine = fixture.engine();
+        let job = fixture.job(&["exit 9"], 3);
+        let first = engine.cycle(&job);
+        assert!(matches!(first.action, Action::Ran(Outcome::Failed { code: Some(9), .. })), "{:?}", first.action);
+        assert_eq!(first.next_wait, Duration::from_secs(1), "failures wait for retry");
+
+        let state = Store::new(&fixture.base.join("state")).load("t");
+        assert_eq!(state.attempts, 1);
+        assert_eq!(state.acked, None, "a failure must not be marked done");
+        assert!(fixture.event_names().contains(&"failure".to_string()));
+    }
+
+    #[test]
+    fn retries_stop_at_max_attempts_and_the_stop_is_logged() {
+        let fixture = Fixture::new("giveup");
+        let engine = fixture.engine();
+        let job = fixture.job(&["exit 9"], 3);
+        for _ in 0..3 {
+            engine.cycle(&job);
+        }
+        let state = Store::new(&fixture.base.join("state")).load("t");
+        assert_eq!(state.attempts, 3, "three attempts, not four");
+        let events = fixture.event_names();
+        assert_eq!(events.iter().filter(|e| *e == "failure").count(), 3);
+        assert_eq!(events.iter().filter(|e| *e == "gave_up").count(), 1, "{:?}", events);
+
+        // Further cycles must not run the commands again.
+        let cycle = engine.cycle(&job);
+        assert_eq!(cycle.action, Action::GaveUp);
+        assert_eq!(fixture.event_names().iter().filter(|e| *e == "gave_up").count(), 1, "only once");
+    }
+
+    #[test]
+    fn a_new_commit_after_giving_up_tries_again() {
+        let mut fixture = Fixture::new("recover");
+        let engine = fixture.engine();
+        let job = fixture.job(&["exit 9"], 2);
+        engine.cycle(&job);
+        engine.cycle(&job);
+        assert_eq!(
+            Store::new(&fixture.base.join("state")).load("t").attempts,
+            2
+        );
+
+        fixture.commit("fixed");
+        fixture.push();
+        let cycle = engine.cycle(&job);
+        // The new tip resets the count, so a run happens and fails again (once).
+        assert!(matches!(cycle.action, Action::Ran(_)), "{:?}", cycle.action);
+        let state = Store::new(&fixture.base.join("state")).load("t");
+        assert_eq!(state.attempts, 1, "the count restarts for the new tip");
+    }
+
+    #[test]
+    fn a_missing_repository_is_a_probe_error_and_is_logged() {
+        let fixture = Fixture::new("probeerr");
+        let engine = fixture.engine();
+        let mut job = fixture.job(&["true"], 3);
+        job.url = fixture.base.join("nowhere.git").display().to_string();
+        let cycle = engine.cycle(&job);
+        assert!(matches!(cycle.action, Action::ProbeError(_)), "{:?}", cycle.action);
+        assert!(fixture.event_names().contains(&"probe_error".to_string()));
+        let state = Store::new(&fixture.base.join("state")).load("t");
+        assert_eq!(state.attempts, 0, "a network failure is not the job's fault");
+        assert_eq!(state.acked, None);
+    }
+
+    #[test]
+    fn a_deleted_branch_is_reported_and_keeps_the_acknowledged_commit() {
+        let fixture = Fixture::new("gone");
+        let engine = fixture.engine();
+        let job = fixture.job(&["true"], 3);
+        engine.cycle(&job);
+        let acked = Store::new(&fixture.base.join("state")).load("t").acked;
+        assert!(acked.is_some());
+
+        git(&fixture.work, &["push", "-q", path(&fixture.remote), "--delete", "main"]);
+        let cycle = engine.cycle(&job);
+        assert_eq!(cycle.action, Action::Gone);
+        assert!(fixture.event_names().contains(&"branch_gone".to_string()));
+        assert_eq!(
+            Store::new(&fixture.base.join("state")).load("t").acked,
+            acked,
+            "losing the branch must not erase history"
+        );
+    }
+
+    #[test]
+    fn a_timeout_is_logged_as_a_timeout() {
+        let fixture = Fixture::new("timeout");
+        let engine = fixture.engine();
+        let mut job = fixture.job(&["sleep 900"], 3);
+        job.timeout = Duration::from_secs(1);
+        let cycle = engine.cycle(&job);
+        assert!(matches!(cycle.action, Action::Ran(Outcome::TimedOut { .. })), "{:?}", cycle.action);
+        assert!(fixture.event_names().contains(&"timeout".to_string()));
+    }
+
+    #[test]
+    fn the_wake_table_targets_the_right_job() {
+        let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        table.lock().expect("lock").push(("a".to_string(), tx_a));
+        table.lock().expect("lock").push(("b".to_string(), tx_b));
+        assert!(wake(&table, "b"));
+        assert!(rx_b.try_recv().is_ok());
+        assert!(rx_a.try_recv().is_err());
+        assert!(!wake(&table, "missing"));
+    }
+
+    #[test]
+    fn a_stopped_loop_exits_without_another_cycle() {
+        let fixture = Fixture::new("stoploop");
+        let engine = Arc::new(fixture.engine());
+        let stop = engine.stop_flag();
+        let (tx, rx) = mpsc::channel();
+        let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        let handle = thread::spawn(move || job_loop(job, engine, rx));
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(fixture.run_count(), 1);
+        stop.store(true, Ordering::SeqCst);
+        let _ = tx.send(());
+        handle.join().expect("join");
+        assert_eq!(fixture.run_count(), 1, "no run after stopping");
+    }
+}

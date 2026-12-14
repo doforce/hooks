@@ -44,6 +44,7 @@ impl Json {
         }
     }
 
+    #[cfg(test)]
     pub fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(items) => Some(items),

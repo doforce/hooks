@@ -31,12 +31,6 @@ pub enum Outcome {
     SpawnError(String),
 }
 
-impl Outcome {
-    pub fn ok(&self) -> bool {
-        matches!(self, Outcome::Success { .. })
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub outcome: Outcome,
@@ -176,7 +170,7 @@ impl Runner {
             }
         };
 
-        let _ = fs::remove_file(&self.record_path(&job.id));
+        let _ = fs::remove_file(self.record_path(&job.id));
         let _ = fs::remove_file(&script);
         append_footer(&log, &outcome);
         Ok(RunReport { outcome, log })
@@ -229,8 +223,44 @@ pub fn terminate_group(pgid: i32) {
 }
 
 fn group_alive(pgid: i32) -> bool {
-    // Signal 0 asks the kernel whether the process exists without sending anything.
-    send_checked(pgid, 0)
+    if pgid <= 0 {
+        return false;
+    }
+    let entries = match fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        // Without /proc, fall back to asking the kernel whether the group exists.
+        Err(_) => return send_checked(pgid, 0),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        // /proc/<pid>/stat is "pid (comm) state ppid pgrp ...". comm can contain
+        // spaces and parentheses, so split after the last ')'.
+        let stat = match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            Ok(stat) => stat,
+            Err(_) => continue,
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        let _ppid = fields.next();
+        let pgrp = fields.next().and_then(|p| p.parse::<i32>().ok());
+        if pgrp != Some(pgid) {
+            continue;
+        }
+        // A zombie has already exited; it only waits to be reaped, so it cannot
+        // be killed and must not extend a shutdown.
+        let state = stat[close + 1..].split_whitespace().next().unwrap_or("");
+        if state == "Z" {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 const SIGTERM: i32 = 15;
@@ -255,10 +285,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hooksd-exec-{}-{}", name, std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("temp dir");
-        dir
+        crate::testutil::scratch(&format!("exec-{}", name))
     }
 
     fn job(name: &str, dir: &Path, commands: &[&str], timeout: u64) -> Job {
@@ -286,7 +313,7 @@ mod tests {
         let job = job("ok", &base, &["echo one", "echo two"], 30);
         let r = runner(&base);
         let report = r.run(&job, &"a".repeat(40), &base.join("logs")).expect("run");
-        assert!(report.outcome.ok(), "{:?}", report.outcome);
+        assert!(matches!(report.outcome, Outcome::Success { .. }), "{:?}", report.outcome);
         let text = fs::read_to_string(&report.log).expect("log");
         assert!(text.contains("one"), "{}", text);
         assert!(text.contains("two"), "{}", text);
@@ -340,7 +367,7 @@ mod tests {
         let job = job("straggler", &base, &["sleep 918 &", "echo done"], 30);
         let r = runner(&base);
         let report = r.run(&job, &"e".repeat(40), &base.join("logs")).expect("run");
-        assert!(report.outcome.ok(), "{:?}", report.outcome);
+        assert!(matches!(report.outcome, Outcome::Success { .. }), "{:?}", report.outcome);
         assert_no_leftovers("sleep 918");
     }
 
@@ -397,6 +424,27 @@ mod tests {
         let report = handle.join().expect("join").expect("run");
         assert_eq!(report.outcome, Outcome::Interrupted);
         assert_no_leftovers("sleep 919");
+    }
+
+    #[test]
+    fn a_reaped_group_counts_as_dead_even_if_a_zombie_lingers() {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .process_group(0)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let pgid = child.id() as i32;
+        // Do not wait yet: the exited child stays a zombie in this group.
+        let started = Instant::now();
+        terminate_group(pgid);
+        assert!(
+            started.elapsed() < KILL_GRACE,
+            "a zombie must not hold up termination, took {:?}",
+            started.elapsed()
+        );
+        let _ = child.wait();
     }
 
     fn assert_no_leftovers(pattern: &str) {

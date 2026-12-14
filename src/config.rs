@@ -57,13 +57,45 @@ pub fn load(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read config {}: {}", path.display(), e))?;
     // Relative paths in the config are resolved against the config file itself,
-    // never against the daemon's working directory.
-    let base = path
+    // never against the daemon's working directory, and the result is absolute.
+    // A relative directory would otherwise be reinterpreted by every child
+    // process after it changed its working directory.
+    let base = absolute_base(path)?;
+    parse(&text, &base)
+}
+
+fn absolute_base(config_path: &Path) -> Result<PathBuf, String> {
+    let absolute = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot read the working directory: {}", e))?
+            .join(config_path)
+    };
+    let cleaned = normalize(&absolute);
+    Ok(cleaned
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    parse(&text, &base)
+        .unwrap_or_else(|| PathBuf::from("/")))
+}
+
+// Collapses "." and ".." without touching the filesystem, so a config is resolved
+// the same way whether or not the target exists yet.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
@@ -267,9 +299,9 @@ fn seconds(where_: &str, object: &Json, key: &str, default: u64) -> Result<u64, 
 fn resolve(base: &Path, path: &str) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() {
-        p.to_path_buf()
+        normalize(p)
     } else {
-        base.join(p)
+        normalize(&base.join(p))
     }
 }
 
@@ -322,6 +354,29 @@ mod tests {
         assert_eq!(cfg.state_dir, PathBuf::from("/srv/hooks/state"));
         assert_eq!(cfg.log_dir, PathBuf::from("/srv/hooks/state/logs"));
         assert_eq!(cfg.jobs[0].dir, PathBuf::from("/srv/hooks/work"));
+    }
+
+    #[test]
+    fn a_relative_config_path_produces_absolute_paths() {
+        // The failure this guards: a relative state directory reaches the child
+        // process, whose working directory is the job's, so it cannot be found.
+        let cwd = std::env::current_dir().expect("cwd");
+        let cfg = load(Path::new("examples/jobs.json")).expect("the shipped example must load");
+        assert!(cfg.state_dir.is_absolute(), "{:?}", cfg.state_dir);
+        assert!(cfg.log_dir.is_absolute(), "{:?}", cfg.log_dir);
+        for job in &cfg.jobs {
+            assert!(job.dir.is_absolute(), "{}: {:?}", job.id, job.dir);
+        }
+        assert_eq!(cfg.jobs[0].dir, PathBuf::from("/srv/site"));
+        let _ = cwd;
+    }
+
+    #[test]
+    fn normalises_dot_dot_in_paths() {
+        let cfg = parse_in(r#"{"state_dir": "../state/./x/../y", "jobs": [
+            {"id": "a", "url": "u", "branch": "main", "dir": "/d", "run": "true"}]}"#)
+        .expect("valid");
+        assert_eq!(cfg.state_dir, PathBuf::from("/srv/state/y"));
     }
 
     #[test]

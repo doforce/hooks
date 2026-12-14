@@ -99,7 +99,7 @@ impl Runner {
         // directory delete and a human can see which day a run belongs to.
         let rotation = crate::rotation::Rotation::new(log_dir);
         let log = rotation.run_log_path(&job.id, now(), sha)?;
-        let stamp = format!("{}-{}", now(), short(sha));
+        let stamp = format!("{}-{}", now(), crate::probe::short(sha));
         let script = self.dir.join(format!("{}-{}.sh", job.id, stamp));
 
         // set -e is what makes "the first non-zero exit stops the rest" true.
@@ -205,14 +205,6 @@ fn append_footer(log: &Path, outcome: &Outcome) {
     };
     if let Ok(mut file) = fs::OpenOptions::new().append(true).open(log) {
         let _ = file.write_all(line.as_bytes());
-    }
-}
-
-fn short(sha: &str) -> &str {
-    if sha.len() >= 8 {
-        &sha[..8]
-    } else {
-        sha
     }
 }
 

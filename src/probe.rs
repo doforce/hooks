@@ -108,6 +108,24 @@ fn is_object_id(text: &str) -> bool {
     (text.len() == 40 || text.len() == 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// The one abbreviation of a commit for humans: eight characters, or the whole
+// thing when it is shorter.
+//
+// Five modules used to slice a sha at eight bytes by hand: four copies of the
+// same three-line guard under three names, and one inline
+// "8.min(sha.len())" that the others could not reuse. A second copy of "how much
+// of a sha do we show" is a second answer to a question nobody asked twice. The
+// four copies agreed this time, which is why nothing failed; they could not be
+// kept in agreement except by editing all four.
+pub fn short(sha: &str) -> &str {
+    const KEEP: usize = 8;
+    if sha.len() >= KEEP {
+        &sha[..KEEP]
+    } else {
+        sha
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

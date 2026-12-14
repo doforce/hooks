@@ -8,7 +8,7 @@
 // Date directories make retention a directory delete instead of a scan over
 // thousands of files, and they are obvious to a human reading the tree.
 
-use crate::events::{clock_stamp, cutoff_stamp, day_stamp, EventLog};
+use crate::events::{clock_stamp, cutoff_stamp, day_stamp, is_day_stamp, EventLog};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,8 +34,7 @@ impl Rotation {
 
     pub fn run_log_path(&self, job_id: &str, now_unix: u64, sha: &str) -> std::io::Result<PathBuf> {
         let dir = self.run_dir(job_id, now_unix)?;
-        let short = if sha.len() >= 8 { &sha[..8] } else { sha };
-        Ok(dir.join(format!("{}-{}.log", clock_stamp(now_unix), short)))
+        Ok(dir.join(format!("{}-{}.log", clock_stamp(now_unix), crate::probe::short(sha))))
     }
 
     // Deletes run-log day directories older than keep_days for one job, and the
@@ -147,16 +146,6 @@ impl Summary {
             && self.event_files_partially_pruned == 0
             && self.event_files_removed == 0
     }
-}
-
-fn is_day_stamp(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[..4].iter().all(|b| b.is_ascii_digit())
-        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
-        && bytes[8..].iter().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -286,11 +275,15 @@ mod tests {
         assert_eq!(rot.prune_runs("nobody", 7, BASE).expect("prune"), 0);
     }
 
+    // The guard that stops retention deleting something it did not create.
+    // Asserted from here as well as from events.rs because this is the module
+    // that deletes, so the failure lands here first.
     #[test]
-    fn day_stamp_shape_detection() {
+    fn retention_only_deletes_names_that_are_days() {
         assert!(is_day_stamp("2023-11-14"));
         assert!(!is_day_stamp("2023-11"));
         assert!(!is_day_stamp("20231114xx"));
         assert!(!is_day_stamp("site"));
+        assert!(!is_day_stamp("2023-13-01"), "a month that does not exist is not a day");
     }
 }

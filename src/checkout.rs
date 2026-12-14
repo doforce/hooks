@@ -49,8 +49,8 @@ pub fn update(job: &Job, sha: &str, clean: bool) -> Result<bool, String> {
         eprintln!(
             "hooksd: {}: fetched {} but probed {}",
             job.id,
-            &target[..short(&target)],
-            &sha[..short(sha)]
+            crate::probe::short(&target),
+            crate::probe::short(sha)
         );
     }
 
@@ -67,7 +67,7 @@ pub fn update(job: &Job, sha: &str, clean: bool) -> Result<bool, String> {
 move it into the remote or delete it, then this job can follow it again",
                 job.branch,
                 job.dir.display(),
-                &local[..short(local)]
+                crate::probe::short(local)
             ));
         }
     }
@@ -96,7 +96,7 @@ move it into the remote or delete it, then this job can follow it again",
             return Err(format!(
                 "cannot fast-forward {} to {}: {}",
                 job.branch,
-                &target[..short(&target)],
+                crate::probe::short(&target),
                 e
             ))
         }
@@ -137,14 +137,6 @@ fn is_ancestor(job: &Job, ancestor: &str, descendant: &str) -> Result<bool, Stri
             let stderr = String::from_utf8_lossy(&status.stderr);
             Err(stderr.lines().next().unwrap_or("merge-base failed").to_string())
         }
-    }
-}
-
-fn short(sha: &str) -> usize {
-    if sha.len() >= 8 {
-        8
-    } else {
-        sha.len()
     }
 }
 

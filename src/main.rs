@@ -132,7 +132,7 @@ fn run(options: cli::Cli) -> ExitCode {
                 }
                 let cycle = engine.cycle(job);
                 let at = match &cycle.sha {
-                    Some(sha) => format!(" at {}", &sha[..8.min(sha.len())]),
+                    Some(sha) => format!(" at {}", probe::short(sha)),
                     None => String::new(),
                 };
                 println!("{}: {:?}{}", job.id, cycle.action, at);

@@ -256,7 +256,7 @@ impl Engine {
                     let detail = format!(
                         "{} attempts failed for {}, not retrying until it moves",
                         state.attempts,
-                        &sha[..short_len(&sha)]
+                        crate::probe::short(&sha)
                     );
                     self.record(job, &state, Event::new("gave_up").sha(&sha).detail(&detail));
                     Cycle::new(Action::GaveUp, Some(sha), poll)
@@ -396,14 +396,6 @@ impl<'a> Event<'a> {
     pub fn code(mut self, code: Option<i32>) -> Event<'a> {
         self.code = code;
         self
-    }
-}
-
-fn short_len(sha: &str) -> usize {
-    if sha.len() >= 8 {
-        8
-    } else {
-        sha.len()
     }
 }
 

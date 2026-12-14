@@ -263,6 +263,16 @@ fn local_offset(unix_seconds: u64) -> i64 {
     local - time
 }
 
+// Whether a file or directory name is a day stamp this program produced.
+//
+// Retention deletes by name, so "does this look like a date" is the guard that
+// keeps a rotation from deleting a directory it did not create. It lives here
+// with the stamp it recognises: a second copy is how a name one module writes
+// stops being a name the other recognises.
+pub fn is_day_stamp(text: &str) -> bool {
+    parse_day_stamp(text).is_some()
+}
+
 fn parse_day_stamp(text: &str) -> Option<(i64, u32, u32)> {
     let mut parts = text.split('-');
     let year = parts.next()?.parse::<i64>().ok()?;

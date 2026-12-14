@@ -162,8 +162,8 @@ the real statement and the rule is its explanation.
 
 | rule | what enforces it |
 | --- | --- |
-| Converts days to seconds in one place only | check/day-arithmetic.sh |
-| Retention keeps N days as today plus N-1 | check/day-arithmetic.sh, plus the tests it guards |
+| A concept with one owner has one copy: days, short shas, day stamps | check/one-owner.sh |
+| Retention keeps N days as today plus N-1 | check/one-owner.sh, plus the tests it guards |
 | A script finds the repository root from git, not by counting /.. | check/script-root.sh |
 | Code changes bump the package version in the same change | check/version-bump.sh |
 | Code is rustfmt-formatted and clippy-clean before it lands | check.sh, .githooks/pre-commit |
@@ -173,9 +173,10 @@ Run everything with:
 
     ./check.sh
 
-What the three checkers do not cover, and why, is worth knowing before trusting
-them. check/day-arithmetic.sh bans a literal, so a wrong day count expressed
-without 86400 still passes; the tests around retention are what catch that.
+What the checkers do not cover, and why, is worth knowing before trusting them.
+check/one-owner.sh bans a pattern, so a wrong day count or a short sha expressed
+in a way the table does not name still passes; the tests around retention are
+what catch that.
 check/script-root.sh bans one shape of path arithmetic, so a script that is
 wrong for a different reason still passes; the verification drive is what
 catches that. check/version-bump.sh proves the version string moved, not that

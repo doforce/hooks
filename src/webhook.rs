@@ -4,12 +4,12 @@
 // comparison stays the only thing that decides whether commands run. The body
 // is read only to verify GitHub's HMAC signature; its JSON payload is never
 // interpreted. Authentication keeps strangers from making the daemon ask git at
-// all, and the JSON content-type requirement keeps the endpoint to JSON
-// webhook senders.
+// all, POST requests must be JSON so a form post cannot slip in, and a GET may
+// carry its credential in the query string with no content type.
 
 use crate::sha256::HmacSha256;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -21,12 +21,43 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SECRET_HEADER: &str = "x-webhook-secret";
 const SIGNATURE_HEADER: &str = "x-hub-signature-256";
 
+// The request line is parsed once so the method check, job lookup, query
+// credential, and log line all read the same fields.
+pub struct RequestLine<'a> {
+    pub method: &'a str,
+    pub target: &'a str,
+}
+
+impl<'a> RequestLine<'a> {
+    pub fn parse(line: &'a str) -> Option<Self> {
+        let mut parts = line.split_whitespace();
+        let method = parts.next()?;
+        let target = parts.next()?;
+        Some(Self { method, target })
+    }
+
+    // The path selects the job, so the query and fragment never take part in
+    // that decision and never reach the log.
+    pub fn path(&self) -> &'a str {
+        self.target.split(['?', '#']).next().unwrap_or("")
+    }
+
+    fn query(&self) -> Option<&'a str> {
+        let before_fragment = self.target.split('#').next().unwrap_or("");
+        let (_, query) = before_fragment.split_once('?')?;
+        Some(query)
+    }
+}
+
 // Returns the job id from "/hook/<id>" or "/<id>". None means the path names no job.
+#[cfg(test)]
 pub fn job_from_path(request_line: &str) -> Option<String> {
-    let mut parts = request_line.split_whitespace();
-    let _method = parts.next()?;
-    let target = parts.next()?;
-    let path = target.split(['?', '#']).next().unwrap_or("");
+    let request = RequestLine::parse(request_line)?;
+    job_from_request(&request)
+}
+
+fn job_from_request(request: &RequestLine<'_>) -> Option<String> {
+    let path = request.path();
     let trimmed = path.trim_start_matches('/');
     let id = match trimmed.strip_prefix("hook/") {
         Some(rest) => rest,
@@ -39,6 +70,8 @@ pub fn job_from_path(request_line: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+type Logger = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub fn serve(
     addr: &str,
     stop: Arc<AtomicBool>,
@@ -46,6 +79,21 @@ pub fn serve(
     on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    let log: Logger = Arc::new(|line: &str| eprintln!("{}", line));
+    serve_listener(listener, addr, stop, secret, on_hint, log)
+}
+
+// Takes an already bound listener so tests can learn the port without racing
+// another test for the same freed address. The logger is a parameter so tests
+// can assert the exact console lines without capturing the process's stderr.
+fn serve_listener(
+    listener: TcpListener,
+    addr: &str,
+    stop: Arc<AtomicBool>,
+    secret: String,
+    on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    log: Logger,
+) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     eprintln!("hooksd: webhook listener on http://{} version={}", addr, crate::VERSION);
     loop {
@@ -53,11 +101,12 @@ pub fn serve(
             return Ok(());
         }
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 let on_hint = on_hint.clone();
                 let secret = secret.clone();
+                let log = log.clone();
                 thread::spawn(move || {
-                    let _ = handle(stream, secret, on_hint.as_ref());
+                    let _ = handle(stream, peer, secret, on_hint.as_ref(), log.as_ref());
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -71,55 +120,110 @@ pub fn serve(
     }
 }
 
-fn handle(mut stream: TcpStream, secret: String, on_hint: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+fn handle(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    secret: String,
+    on_hint: &(dyn Fn(&str) -> bool + Send + Sync),
+    log: &(dyn Fn(&str) + Send + Sync),
+) -> std::io::Result<()> {
+    if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err() {
+        return respond(
+            stream,
+            peer,
+            LogTarget::none(),
+            log,
+            400,
+            "incomplete request\n",
+        );
+    }
     let mut head = Vec::new();
     let mut buffer = [0u8; 1024];
     let header_end = loop {
-        let read = stream.read(&mut buffer)?;
-        if read == 0 {
-            return respond(stream, 400, "incomplete request\n");
-        }
+        let read = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => {
+                return respond(
+                    stream,
+                    peer,
+                    LogTarget::from_head(&head),
+                    log,
+                    400,
+                    "incomplete request\n",
+                );
+            }
+            Ok(read) => read,
+        };
         head.extend_from_slice(&buffer[..read]);
         if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
         }
         if head.len() > MAX_HEAD {
-            return respond(stream, 431, "headers too large\n");
+            return respond(
+                stream,
+                peer,
+                LogTarget::from_head(&head),
+                log,
+                431,
+                "headers too large\n",
+            );
         }
     };
     if header_end > MAX_HEAD {
-        return respond(stream, 431, "headers too large\n");
+        return respond(
+            stream,
+            peer,
+            LogTarget::from_head(&head),
+            log,
+            431,
+            "headers too large\n",
+        );
     }
 
     // Headers are parsed as text. The body is read only to verify GitHub's HMAC
     // signature, and its JSON payload is still ignored after authentication.
     let body_start = header_end + 4;
     let text = String::from_utf8_lossy(&head[..header_end]);
-    let shared_ok = !secret.is_empty()
-        && presented_secret(&text)
-            .map(|presented| constant_time_eq(presented.as_bytes(), secret.as_bytes()))
-            .unwrap_or(false);
+    let request = match RequestLine::parse(text.lines().next().unwrap_or("")) {
+        Some(request) => request,
+        None => {
+            return respond(
+                stream,
+                peer,
+                LogTarget::none(),
+                log,
+                400,
+                "bad request line\n",
+            );
+        }
+    };
+    let target = LogTarget::from_request(&request);
+    let is_post = request.method == "POST";
+    if request.method != "GET" && !is_post {
+        return respond(stream, peer, target, log, 405, "method not allowed\n");
+    }
+
+    let shared_ok = shared_secret_ok(&text, &request, &secret);
 
     if !shared_ok {
-        if secret.is_empty() {
-            return respond(stream, 401, "unauthorized\n");
+        if secret.is_empty() || !is_post {
+            return respond(stream, peer, target, log, 401, "unauthorized\n");
         }
         let Some(expected) = github_signature(&text) else {
-            return respond(stream, 401, "unauthorized\n");
+            return respond(stream, peer, target, log, 401, "unauthorized\n");
         };
         let Some(length) = content_length(&text) else {
-            return respond(stream, 400, "content-length required\n");
+            return respond(stream, peer, target, log, 400, "content-length required\n");
         };
         if length > MAX_BODY {
-            return respond(stream, 413, "payload too large\n");
+            return respond(stream, peer, target, log, 413, "payload too large\n");
         }
         if header_value(&text, "expect")
             .map(|value| value.eq_ignore_ascii_case("100-continue"))
             .unwrap_or(false)
+            && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
+                || stream.flush().is_err())
         {
-            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-            stream.flush()?;
+            return respond(stream, peer, target, log, 400, "incomplete request\n");
         }
 
         let mut mac = HmacSha256::new(secret.as_bytes());
@@ -130,30 +234,45 @@ fn handle(mut stream: TcpStream, secret: String, on_hint: &dyn Fn(&str) -> bool)
         remaining -= take;
         while remaining > 0 {
             let want = remaining.min(buffer.len());
-            let read = stream.read(&mut buffer[..want])?;
-            if read == 0 {
-                return respond(stream, 400, "incomplete body\n");
-            }
+            let read = match stream.read(&mut buffer[..want]) {
+                Ok(0) | Err(_) => {
+                    return respond(stream, peer, target, log, 400, "incomplete body\n");
+                }
+                Ok(read) => read,
+            };
             mac.update(&buffer[..read]);
             remaining -= read;
         }
         if !constant_time_eq(&mac.finish(), &expected) {
-            return respond(stream, 401, "unauthorized\n");
+            return respond(stream, peer, target, log, 401, "unauthorized\n");
         }
     }
-    if !json_content_type(&text) {
-        return respond(stream, 415, "content-type must be application/json\n");
+    if is_post && !json_content_type(&text) {
+        return respond(
+            stream,
+            peer,
+            target,
+            log,
+            415,
+            "content-type must be application/json\n",
+        );
     }
 
-    let request_line = text.lines().next().unwrap_or("");
-    let id = match job_from_path(request_line) {
+    let id = match job_from_request(&request) {
         Some(id) => id,
-        None => return respond(stream, 404, "no job in the path\n"),
+        None => return respond(stream, peer, target, log, 404, "no job in the path\n"),
     };
     if on_hint(&id) {
-        respond(stream, 202, "checking\n")
+        respond(stream, peer, target, log, 202, "checking\n")
     } else {
-        respond(stream, 404, "unknown job or not a webhook job\n")
+        respond(
+            stream,
+            peer,
+            target,
+            log,
+            404,
+            "unknown job or not a webhook job\n",
+        )
     }
 }
 
@@ -178,17 +297,71 @@ fn json_content_type(head: &str) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
-fn presented_secret(head: &str) -> Option<&str> {
-    if let Some(value) = header_value(head, SECRET_HEADER) {
-        return Some(value);
+// Any one matching credential authenticates. Each candidate is compared in
+// constant time so a wrong guess does not reveal how many bytes matched.
+fn shared_secret_ok(head: &str, request: &RequestLine<'_>, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
     }
-    let auth = header_value(head, "authorization")?;
-    let (scheme, token) = auth.split_once(' ')?;
-    if scheme.eq_ignore_ascii_case("bearer") {
-        Some(token.trim())
-    } else {
-        None
+    let expected = secret.as_bytes();
+    if header_value(head, SECRET_HEADER)
+        .map(|value| constant_time_eq(value.as_bytes(), expected))
+        .unwrap_or(false)
+    {
+        return true;
     }
+    if let Some(auth) = header_value(head, "authorization") {
+        if let Some((scheme, token)) = auth.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(token.trim().as_bytes(), expected)
+            {
+                return true;
+            }
+        }
+    }
+    query_secrets(request)
+        .iter()
+        .any(|value| constant_time_eq(value.as_slice(), expected))
+}
+
+// Candidate secrets from the URL query. A request may carry several `k`
+// values; any matching one authenticates.
+fn query_secrets(request: &RequestLine<'_>) -> Vec<Vec<u8>> {
+    let Some(query) = request.query() else {
+        return Vec::new();
+    };
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            if name == "k" {
+                percent_decode(value)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+// Decodes percent escapes to bytes. `+` stays `+` because this is a query
+// parameter, not a form-encoded body, and a secret containing `+` must work
+// whether it was sent literally or as %2B.
+fn percent_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hi = hex_nibble(*bytes.get(index + 1)?)?;
+            let lo = hex_nibble(*bytes.get(index + 2)?)?;
+            out.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(out)
 }
 
 fn content_length(head: &str) -> Option<usize> {
@@ -232,17 +405,64 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn respond(mut stream: TcpStream, status: u16, body: &str) -> std::io::Result<()> {
-    let reason = match status {
-        202 => "Accepted",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        431 => "Request Header Fields Too Large",
-        _ => "OK",
-    };
+// One log line per response, built from the method and query-free path. Control
+// characters are replaced because a crafted request line must not be able to
+// forge extra journal lines.
+struct LogTarget {
+    method: String,
+    path: String,
+}
+
+impl LogTarget {
+    fn none() -> Self {
+        Self {
+            method: "-".to_string(),
+            path: "-".to_string(),
+        }
+    }
+
+    fn from_head(head: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(head);
+        let first_line = text.lines().next().unwrap_or("");
+        match RequestLine::parse(first_line) {
+            Some(request) => Self::from_request(&request),
+            None => Self::none(),
+        }
+    }
+
+    fn from_request(request: &RequestLine<'_>) -> Self {
+        Self {
+            method: sanitize_field(request.method),
+            path: sanitize_field(request.path()),
+        }
+    }
+}
+
+fn sanitize_field(value: &str) -> String {
+    // A malformed request line can put the query in the method token, so both
+    // fields are stripped before logging, not just the path.
+    value
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn respond(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    target: LogTarget,
+    log: &(dyn Fn(&str) + Send + Sync),
+    status: u16,
+    body: &str,
+) -> std::io::Result<()> {
+    let reason = reason_phrase(status);
+    log(&format!(
+        "hooksd: webhook request from {}: {} {} -> {} {}",
+        peer, target.method, target.path, status, reason
+    ));
     let response = format!(
         "HTTP/1.1 {} {}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
         status,
@@ -254,6 +474,20 @@ fn respond(mut stream: TcpStream, status: u16, body: &str) -> std::io::Result<()
     stream.flush()
 }
 
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        _ => "OK",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,29 +495,54 @@ mod tests {
     const SECRET: &str = "s3cret-token";
 
     fn start_server(secret: &str, hint: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> (u16, Arc<AtomicBool>, thread::JoinHandle<std::io::Result<()>>) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let port = {
-            let probe = TcpListener::bind("127.0.0.1:0").expect("bind");
-            probe.local_addr().expect("addr").port()
-        };
+        let log: Logger = Arc::new(|_: &str| {});
+        start_server_with_log(secret, hint, log)
+    }
+
+    fn start_server_with_log(
+        secret: &str,
+        hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        log: Logger,
+    ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<std::io::Result<()>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
         let addr = format!("127.0.0.1:{}", port);
+        let stop = Arc::new(AtomicBool::new(false));
         let stop_for_server = stop.clone();
         let secret = secret.to_string();
-        let server = thread::spawn(move || serve(&addr, stop_for_server, secret, hint));
+        let server = thread::spawn(move || {
+            serve_listener(listener, &addr, stop_for_server, secret, hint, log)
+        });
         (port, stop, server)
     }
 
-    fn send(port: u16, request: &str) -> String {
+    fn send_request(port: u16, request: &str, close_write: bool) -> String {
         let mut response = String::new();
         for _ in 0..100 {
             if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
                 stream.write_all(request.as_bytes()).expect("write");
+                if close_write {
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
                 let _ = stream.read_to_string(&mut response);
                 return response;
             }
             thread::sleep(Duration::from_millis(20));
         }
         panic!("could not connect to test server");
+    }
+
+    fn send(port: u16, request: &str) -> String {
+        send_request(port, request, false)
+    }
+
+    fn logger() -> (Logger, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let lines_for_log = lines.clone();
+        let log: Logger = Arc::new(move |line: &str| {
+            lines_for_log.lock().expect("lock").push(line.to_string());
+        });
+        (log, lines)
     }
 
     fn valid_request(path: &str) -> String {
@@ -316,6 +575,76 @@ mod tests {
         assert_eq!(job_from_path("GET /hook/ HTTP/1.1"), None);
         assert_eq!(job_from_path("GET /hook/a/b HTTP/1.1"), None);
         assert_eq!(job_from_path("garbage"), None);
+    }
+
+    #[test]
+    fn request_line_splits_method_target_path_and_query() {
+        let line = RequestLine::parse("GET /hook/site?k=abc#frag HTTP/1.1").expect("parse");
+        assert_eq!(line.method, "GET");
+        assert_eq!(line.target, "/hook/site?k=abc#frag");
+        assert_eq!(line.path(), "/hook/site");
+        assert_eq!(line.query(), Some("k=abc"));
+        assert!(RequestLine::parse("GET").is_none());
+        assert!(RequestLine::parse("").is_none());
+    }
+
+    #[test]
+    fn a_fragment_before_a_question_mark_is_not_a_query() {
+        let line = RequestLine::parse("GET /hook/site#frag?k=abc HTTP/1.1").expect("parse");
+        assert_eq!(line.path(), "/hook/site");
+        assert_eq!(line.query(), None);
+    }
+
+    #[test]
+    fn extracts_query_secrets_from_any_parameter_position() {
+        let line = RequestLine::parse("GET /hook/site?x=1&k=one&k=two HTTP/1.1").expect("parse");
+        assert_eq!(query_secrets(&line), vec![b"one".to_vec(), b"two".to_vec()]);
+
+        let other_name = RequestLine::parse("GET /hook/site?kk=secret HTTP/1.1").expect("parse");
+        assert!(query_secrets(&other_name).is_empty());
+
+        let no_query = RequestLine::parse("GET /hook/site HTTP/1.1").expect("parse");
+        assert!(query_secrets(&no_query).is_empty());
+
+        let fragment = RequestLine::parse("GET /hook/site?k=abc#tail HTTP/1.1").expect("parse");
+        assert_eq!(query_secrets(&fragment), vec![b"abc".to_vec()]);
+
+        let no_value = RequestLine::parse("GET /hook/site?k HTTP/1.1").expect("parse");
+        assert!(query_secrets(&no_value).is_empty());
+    }
+
+    #[test]
+    fn percent_decodes_query_values_but_keeps_plus_literal() {
+        assert_eq!(percent_decode("s3cret%2Dtoken"), Some(b"s3cret-token".to_vec()));
+        assert_eq!(percent_decode("a+b"), Some(b"a+b".to_vec()));
+        assert_eq!(percent_decode("a%2Bb"), Some(b"a+b".to_vec()));
+        assert_eq!(percent_decode("a%20b"), Some(b"a b".to_vec()));
+        assert_eq!(percent_decode("%73%65%63"), Some(b"sec".to_vec()));
+        assert_eq!(percent_decode("bad%2"), None);
+        assert_eq!(percent_decode("bad%zz"), None);
+        assert_eq!(percent_decode(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn logged_targets_drop_the_query_and_sanitize_control_characters() {
+        let partial = LogTarget::from_head(b"GET /hook/site?k=SECRET");
+        assert_eq!(partial.method, "GET");
+        assert_eq!(partial.path, "/hook/site");
+
+        let control = LogTarget::from_head(b"GET /hook/\x1b[31msite HTTP/1.1\r\n");
+        assert_eq!(control.path, "/hook/?[31msite");
+        assert!(!control.path.chars().any(|c| c.is_control()));
+
+        let malformed = LogTarget::from_head(b"GET/hook/site?k=SECRET HTTP/1.1\r\n");
+        assert_eq!(malformed.method, "GET/hook/site");
+        assert!(!malformed.method.contains("SECRET"));
+
+        let newline = LogTarget::from_head(b"GET /hook/site HTTP/1.1\r\nfake");
+        assert_eq!(newline.method, "GET");
+        assert_eq!(newline.path, "/hook/site");
+
+        let none = LogTarget::from_head(b"");
+        assert_eq!((none.method.as_str(), none.path.as_str()), ("-", "-"));
     }
 
     #[test]
@@ -506,6 +835,320 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
         stop.store(true, Ordering::SeqCst);
         server.join().expect("join").expect("serve");
+    }
+
+    #[test]
+    fn a_get_with_the_query_secret_and_no_content_type_triggers_the_job() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
+            seen_for_hint.lock().expect("lock").push(id.to_string());
+            id == "site"
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let response = send(
+            port,
+            &format!("GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(seen.lock().expect("lock").as_slice(), &["site".to_string()]);
+    }
+
+    #[test]
+    fn a_get_with_a_header_secret_needs_no_content_type() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
+            if id == "site" {
+                *seen_for_hint.lock().expect("lock") += 1;
+            }
+            id == "site"
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let by_header = send(
+            port,
+            &format!(
+                "GET /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(by_header.starts_with("HTTP/1.1 202"), "{}", by_header);
+
+        let by_bearer = send(
+            port,
+            &format!(
+                "GET /hook/site HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(by_bearer.starts_with("HTTP/1.1 202"), "{}", by_bearer);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 2);
+    }
+
+    #[test]
+    fn a_post_with_the_query_secret_and_json_triggers_the_job() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
+            if id == "site" {
+                *seen_for_hint.lock().expect("lock") += 1;
+            }
+            id == "site"
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let response = send(
+            port,
+            &format!(
+                "POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}",
+                SECRET
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 1);
+    }
+
+    #[test]
+    fn any_one_matching_credential_authenticates() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let wrong_header_right_query = send(
+            port,
+            &format!(
+                "GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\nx-webhook-secret: nope\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(
+            wrong_header_right_query.starts_with("HTTP/1.1 202"),
+            "{}",
+            wrong_header_right_query
+        );
+
+        let wrong_query_right_header = send(
+            port,
+            &format!(
+                "GET /hook/site?k=nope HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(
+            wrong_query_right_header.starts_with("HTTP/1.1 202"),
+            "{}",
+            wrong_query_right_header
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+    }
+
+    #[test]
+    fn rejects_a_missing_or_wrong_query_secret() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
+            *seen_for_hint.lock().expect("lock") += 1;
+            true
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let missing = send(port, "GET /hook/site HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(missing.starts_with("HTTP/1.1 401"), "{}", missing);
+
+        let wrong = send(port, "GET /hook/site?k=nope HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(wrong.starts_with("HTTP/1.1 401"), "{}", wrong);
+
+        let wrong_param = send(
+            port,
+            &format!("GET /hook/site?x={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
+        );
+        assert!(wrong_param.starts_with("HTTP/1.1 401"), "{}", wrong_param);
+
+        let wrong_post = send(
+            port,
+            "POST /hook/site?k=nope HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+        );
+        assert!(wrong_post.starts_with("HTTP/1.1 401"), "{}", wrong_post);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 0, "unauthorized requests must not trigger a job");
+    }
+
+    #[test]
+    fn accepts_a_percent_encoded_query_secret() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        // s3cret-token with the hyphen percent-encoded.
+        let response = send(port, "GET /hook/site?k=s3cret%2Dtoken HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+    }
+
+    #[test]
+    fn accepts_a_literal_plus_in_the_query_secret() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (port, stop, server) = start_server("a+b", hint);
+
+        let literal = send(port, "GET /hook/site?k=a+b HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(literal.starts_with("HTTP/1.1 202"), "{}", literal);
+
+        let encoded = send(port, "GET /hook/site?k=a%2Bb HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(encoded.starts_with("HTTP/1.1 202"), "{}", encoded);
+
+        let space = send(port, "GET /hook/site?k=a%20b HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(space.starts_with("HTTP/1.1 401"), "{}", space);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+    }
+
+    #[test]
+    fn a_post_with_a_query_secret_still_requires_json() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
+            *seen_for_hint.lock().expect("lock") += 1;
+            true
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let response = send(
+            port,
+            &format!(
+                "POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\ncontent-type: text/plain\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 415"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 0, "rejected requests must not trigger a job");
+    }
+
+    #[test]
+    fn rejects_unsupported_methods_with_405() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
+            *seen_for_hint.lock().expect("lock") += 1;
+            true
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let put = send(
+            port,
+            &format!(
+                "PUT /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(put.starts_with("HTTP/1.1 405"), "{}", put);
+
+        let delete = send(
+            port,
+            &format!("DELETE /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
+        );
+        assert!(delete.starts_with("HTTP/1.1 405"), "{}", delete);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 0, "unsupported methods must not trigger a job");
+    }
+
+    #[test]
+    fn logs_each_request_without_the_query_string_or_secret() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (log, lines) = logger();
+        let (port, stop, server) = start_server_with_log(SECRET, hint, log);
+
+        let ok = send(
+            port,
+            &format!("GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
+        );
+        assert!(ok.starts_with("HTTP/1.1 202"), "{}", ok);
+
+        let denied = send(
+            port,
+            "POST /hook/site?k=query-secret-value HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\r\n",
+        );
+        assert!(denied.starts_with("HTTP/1.1 401"), "{}", denied);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        let lines = lines.lock().expect("lock");
+        assert_eq!(lines.len(), 2, "{:?}", lines);
+        assert!(
+            lines[0].starts_with("hooksd: webhook request from 127.0.0.1:"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("GET /hook/site -> 202 Accepted"), "{}", lines[0]);
+        assert!(lines[1].contains("POST /hook/site -> 401 Unauthorized"), "{}", lines[1]);
+        for line in lines.iter() {
+            assert!(!line.contains(SECRET), "{}", line);
+            assert!(!line.contains("query-secret-value"), "{}", line);
+            assert!(!line.contains('?'), "{}", line);
+        }
+    }
+
+    #[test]
+    fn logs_incomplete_and_oversized_requests() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
+        let (log, lines) = logger();
+        let (port, stop, server) = start_server_with_log(SECRET, hint, log);
+
+        let incomplete = send_request(
+            port,
+            &format!("GET /hook/site?k={} HTTP/1.1\r\n", SECRET),
+            true,
+        );
+        assert!(incomplete.starts_with("HTTP/1.1 400"), "{}", incomplete);
+
+        let oversized = send(
+            port,
+            &format!(
+                "GET /hook/site?k={} HTTP/1.1\r\nx: {}\r\n",
+                SECRET,
+                "a".repeat(MAX_HEAD)
+            ),
+        );
+        assert!(oversized.starts_with("HTTP/1.1 431"), "{}", oversized);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        let lines = lines.lock().expect("lock");
+        assert_eq!(lines.len(), 2, "{:?}", lines);
+        assert!(
+            lines[0].contains("GET /hook/site -> 400 Bad Request"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("GET /hook/site -> 431 Request Header Fields Too Large"),
+            "{}",
+            lines[1]
+        );
+        for line in lines.iter() {
+            assert!(!line.contains(SECRET), "{}", line);
+            assert!(!line.contains('?'), "{}", line);
+        }
     }
 
     #[test]

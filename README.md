@@ -277,19 +277,36 @@ Webhook-mode jobs are not polled and get no polling thread. With `serve`, a requ
 to `http://host:port/hook/<id>` wakes that job to check its remote. Poll-mode jobs
 reject webhooks.
 
-The shared secret comes from the `HOOKS_SECRET` environment variable. Every
-webhook request must use `Content-Type: application/json` (optional parameters
-such as `charset` are allowed) and present one of these credentials:
+The shared secret comes from the `HOOKS_SECRET` environment variable. The
+endpoint accepts `GET` and `POST`; any other method answers `405 Method Not
+Allowed`. A `POST` must use `Content-Type: application/json` (optional
+parameters such as `charset` are allowed); a `GET` needs no content type.
+Every webhook request must present one of these credentials:
 
-- GitHub's `X-Hub-Signature-256: sha256=<hex>` header, an HMAC-SHA256 of the raw
-  request body using `HOOKS_SECRET`. GitHub sends this when you set the webhook
-  secret in the repository settings.
+- The `k` query parameter, for example `/hook/docs?k=<secret>`. Percent-encoded
+  values are decoded, and `+` stays literal. This is the easiest form for a GET.
 - `X-Webhook-Secret: <secret>` for direct requests.
 - `Authorization: Bearer <secret>` for direct requests.
+- GitHub's `X-Hub-Signature-256: sha256=<hex>` header on a `POST`, an HMAC-SHA256
+  of the raw request body using `HOOKS_SECRET`. GitHub sends this when you set
+  the webhook secret in the repository settings.
 
-A missing or wrong credential answers `401 Unauthorized`; any other content type
+Any one matching credential authenticates the request.
+
+A missing or wrong credential answers `401 Unauthorized`; a non-JSON `POST`
 answers `415 Unsupported Media Type`; an unknown id or a poll-mode job answers
-`404 Not Found`; a known webhook job answers `202 Accepted`.
+`404 Not Found`; a known webhook job answers `202 Accepted`. A malformed or
+incomplete request answers `400 Bad Request`, and headers over 16 KiB answer
+`431 Request Header Fields Too Large`.
+
+Every webhook request attempt logs one line to stderr for its final response, so
+an operator can tell whether a webhook reached the daemon:
+
+    hooksd: webhook request from 127.0.0.1:51234: GET /hook/docs -> 202 Accepted
+
+The line names the peer, method, path and status. The query string is never
+logged, so a `?k=` secret does not reach the journal, and control characters in
+the request line are replaced.
 
 To trigger from GitHub, add a webhook with the payload URL
 `https://your-host/hook/<job-id>`, Content type `application/json`, and the
@@ -298,6 +315,8 @@ makes GitHub deliver an event; the webhook wakes the job and the commit
 comparison decides whether commands run.
 
 To trigger by hand:
+
+    curl "http://127.0.0.1:8931/hook/docs?k=$HOOKS_SECRET"
 
     curl -X POST http://127.0.0.1:8931/hook/docs \
       -H 'Content-Type: application/json' \

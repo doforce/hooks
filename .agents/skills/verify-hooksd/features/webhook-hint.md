@@ -4,12 +4,18 @@
 
 - Serves an HTTP listener with `serve`, default `127.0.0.1:8931`.
 - A webhook-mode job has no polling thread and is not probed at startup.
-- `POST /hook/<job-id>` wakes that webhook job; poll-mode jobs reject webhooks.
-- Requires `Content-Type: application/json` and the secret from `HOOKS_SECRET`
-  in `X-Webhook-Secret`, `Authorization: Bearer`, or GitHub's
-  `X-Hub-Signature-256` HMAC over the raw body.
-- Answers 202 for a known webhook job, 401 for a missing/wrong credential, 415 for
-  a non-JSON content type, and 404 for an unknown id or a poll-mode job.
+- `GET /hook/<job-id>` and `POST /hook/<job-id>` wake that webhook job;
+  poll-mode jobs reject webhooks and other methods answer 405.
+- A `POST` requires `Content-Type: application/json`; a `GET` needs no
+  content type. Every request presents the secret from `HOOKS_SECRET` as the
+  `k` query parameter (for example `?k=<secret>`, percent-decoded with `+`
+  kept literal), `X-Webhook-Secret`, `Authorization: Bearer`, or for a `POST`
+  GitHub's `X-Hub-Signature-256` HMAC over the raw body.
+- Answers 202 for a known webhook job, 401 for a missing/wrong credential, 405 for
+  an unsupported method, 415 for a non-JSON `POST`, and 404 for an unknown id
+  or a poll-mode job.
+- Logs one console line per request with peer, method, path without its query
+  string, and status, so a webhook delivery can be seen without leaking `?k=`.
 - Reads the body only to verify the GitHub signature. The payload never authorises
   work, only the commit comparison does.
 
@@ -39,9 +45,12 @@ Start the daemon in the background with the script, which waits for the
     pid=$(.agents/skills/verify-hooksd/scripts/start-daemon.sh "$base" 127.0.0.1:8931)
 
     .agents/skills/verify-hooksd/scripts/push-change.sh "$base" v2 >/dev/null
+    curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8931/hook/site?k=$HOOKS_SECRET"
+    # 202 (GET with no content type)
     curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8931/hook/site \
       -H 'Content-Type: application/json' -H 'X-Webhook-Secret: verify-secret' -d '{}'
     # 202
+    grep 'webhook request' "$base/evidence/daemon.stderr"
     curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8931/hook/nope \
       -H 'Content-Type: application/json' -H 'X-Webhook-Secret: verify-secret' -d '{}'
     # 404

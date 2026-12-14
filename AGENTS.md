@@ -59,18 +59,23 @@ never triggered by webhooks. Webhook jobs own no polling timer, are not probed a
 startup, and run only when a webhook names them. Running both modes for one job
 wastes probes and makes behaviour depend on which trigger arrives first.
 
-**The webhook is an authenticated hint, and its body is meaningless.** A request
-must name `application/json` as its content type and present a credential from
-the `HOOKS_SECRET` environment variable: `X-Webhook-Secret`,
-`Authorization: Bearer`, or GitHub's `X-Hub-Signature-256` HMAC over the raw
-body. A config with any webhook job requires a non-empty `HOOKS_SECRET`;
-startup refuses it otherwise, and `webhook_secret` in jobs.yaml is an unknown
-key. The body is read only to verify the GitHub signature, never to decide what
-work to do. Even after authentication, safety comes from the commit comparison
-being the only thing that authorises work, so a webhook can do no more than make
-the program ask git once. Keep it that way: authenticating the hint must not make
-it authoritative, or a second decision would slip in front of the only one that
-should exist.
+**The webhook is an authenticated hint, and its body is meaningless.** The
+endpoint accepts `GET` and `POST`; other methods answer `405`. A `POST` must
+name `application/json` as its content type, while a `GET` needs no content
+type. A request must present a credential from the `HOOKS_SECRET` environment
+variable: the `k` query parameter (URL percent-decoded, literal `+` kept),
+`X-Webhook-Secret`, `Authorization: Bearer`, or GitHub's
+`X-Hub-Signature-256` HMAC over a `POST`'s raw body. Any one matching
+credential authenticates. A config with any webhook job requires a non-empty
+`HOOKS_SECRET`; startup refuses it otherwise, and `webhook_secret` in jobs.yaml
+is an unknown key. The body is read only to verify the GitHub signature, never
+to decide what work to do. Every request attempt logs one console line naming
+the peer, method, path without its query string, and response status; the query
+string is never logged because it may carry the secret. Even after
+authentication, safety comes from the commit comparison being the only thing
+that authorises work, so a webhook can do no more than make the program ask git
+once. Keep it that way: authenticating the hint must not make it authoritative,
+or a second decision would slip in front of the only one that should exist.
 
 **Updating a working directory checks out the branch and moves it forward.** The
 job owns `branch` in that directory, so the directory ends up on the branch, at

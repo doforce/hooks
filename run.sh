@@ -17,8 +17,9 @@
 #   -n, --no-start        deploy without starting now
 #   --user <name>         run the service as this user instead of root
 #
-# Uninstalling keeps /etc/hooksd/jobs.yaml, the state directory and the logs.
-# Deleting a config you hand-edited is not something a script should guess at.
+# Uninstalling keeps /etc/hooksd/jobs.yaml, /etc/hooksd/hooksd.env, the state
+# directory and the logs. Deleting a config you hand-edited is not something a
+# script should guess at.
 
 set -eu
 
@@ -29,6 +30,7 @@ UNIT_PATH=$UNIT_DIR/$UNIT
 BIN_PATH=/usr/local/bin/$NAME
 CONF_DIR=/etc/hooksd
 CONF_PATH=$CONF_DIR/jobs.yaml
+ENV_PATH=$CONF_DIR/hooksd.env
 # Written on deploy, required by uninstall, so we never delete another unit.
 MARKER=$CONF_DIR/.installed-by-run.sh
 SOURCE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -163,7 +165,7 @@ do_uninstall() {
 	fi
 	rm -f "$BIN_PATH" "$MARKER"
 	say "removed $BIN_PATH"
-	say "kept $CONF_PATH, the state directory and the logs"
+	say "kept $CONF_PATH, $ENV_PATH, the state directory and the logs"
 }
 
 case $ACTION in
@@ -209,6 +211,15 @@ install -d "$(dirname "$BIN_PATH")"
 install -m 0755 "$BUILT" "$BIN_PATH.new"
 mv -f "$BIN_PATH.new" "$BIN_PATH"
 say "installed $BIN_PATH ($("$BIN_PATH" --version))"
+
+# The service reads HOOKS_SECRET from $ENV_PATH. Load the same file before
+# checking the config, so --check validates the environment the service gets.
+if [ -f "$ENV_PATH" ]; then
+	set -a
+	# shellcheck disable=SC1090
+	. "$ENV_PATH"
+	set +a
+fi
 
 # 3. Config. An existing file wins, so redeploying never reverts an edit.
 #
@@ -259,6 +270,8 @@ ADDR=${REQUESTED_ADDR:-127.0.0.1:8931}
 		"# --foreground echoes one CSV line per event to stderr, so events reach" \
 		"# the journal. Without it only lifecycle messages are visible there." \
 		"ExecStart=$BIN_PATH --config $CONF_PATH serve $ADDR --foreground" \
+		"# Webhook jobs read HOOKS_SECRET from here. Keep this file mode 0600." \
+		"EnvironmentFile=-$ENV_PATH" \
 		"StandardOutput=journal" \
 		"StandardError=journal" \
 		"Restart=on-failure" \

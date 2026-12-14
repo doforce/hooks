@@ -9,6 +9,8 @@ Type=simple
 # the journal. Without it only the lifecycle lines are visible there.
 # serve runs poll-mode jobs on their timer and wakes webhook-mode jobs on requests.
 ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.yaml serve 127.0.0.1:8931 --foreground
+# Webhook jobs read HOOKS_SECRET from here. Keep this file mode 0600.
+EnvironmentFile=-/etc/hooksd/hooksd.env
 StandardOutput=journal
 StandardError=journal
 Restart=on-failure

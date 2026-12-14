@@ -10,6 +10,7 @@ mod exec;
 mod json;
 mod probe;
 mod rotation;
+mod sha256;
 mod state;
 #[cfg(test)]
 mod testutil;
@@ -82,6 +83,17 @@ fn run(options: cli::Cli) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let secret = match config::webhook_secret_for(
+        &config.jobs,
+        std::env::var(config::SECRET_ENV).ok(),
+    ) {
+        Ok(secret) => secret,
+        Err(message) => {
+            eprintln!("hooksd: {}", message);
+            return ExitCode::from(2);
+        }
+    };
+
     if options.mode == cli::Mode::Check {
         report(&config);
         return ExitCode::SUCCESS;
@@ -138,8 +150,8 @@ fn run(options: cli::Cli) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        cli::Mode::Watch => watch(&config, engine, None),
-        cli::Mode::Serve(addr) => watch(&config, engine, Some(addr)),
+        cli::Mode::Watch => watch(&config, engine, None, None),
+        cli::Mode::Serve(addr) => watch(&config, engine, Some(addr), secret),
         cli::Mode::Check => unreachable!("check returns above"),
     };
     code
@@ -158,7 +170,12 @@ fn retention(config: &config::Config) -> Vec<rotation::JobRetention> {
         .collect()
 }
 
-fn watch(config: &config::Config, engine: Arc<daemon::Engine>, addr: Option<String>) -> ExitCode {
+fn watch(
+    config: &config::Config,
+    engine: Arc<daemon::Engine>,
+    addr: Option<String>,
+    secret: Option<String>,
+) -> ExitCode {
     let stop = engine.stop_flag();
     let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
     let mut loops = Vec::new();
@@ -196,7 +213,7 @@ fn watch(config: &config::Config, engine: Arc<daemon::Engine>, addr: Option<Stri
 
     let server = addr.map(|addr| {
         let stop = stop.clone();
-        let secret = config.webhook_secret.clone().unwrap_or_default();
+        let secret = secret.unwrap_or_default();
         thread::spawn(move || {
             if let Err(e) = webhook::serve(&addr, stop, secret, on_hint) {
                 eprintln!("hooksd: webhook listener failed: {}", e);
@@ -449,7 +466,6 @@ mod tests {
             state_dir,
             keep_run_logs: 30,
             keep_event_logs: 90,
-            webhook_secret: None,
             jobs: vec![job],
         }
     }
@@ -536,7 +552,6 @@ mod tests {
             log_dir: base.join("logs"),
             keep_run_logs: 30,
             keep_event_logs: 90,
-            webhook_secret: None,
             jobs: vec![job_at("a", &dir), job_at("b", &dir)],
         };
         let message = check_layout(&config).expect_err("must refuse");
@@ -554,7 +569,6 @@ mod tests {
             log_dir: base.join("logs"),
             keep_run_logs: 30,
             keep_event_logs: 90,
-            webhook_secret: None,
             jobs: vec![job_at("a", Path::new("rel"))],
         };
         let message = check_layout(&config).expect_err("must refuse");

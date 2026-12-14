@@ -60,10 +60,13 @@ startup, and run only when a webhook names them. Running both modes for one job
 wastes probes and makes behaviour depend on which trigger arrives first.
 
 **The webhook is an authenticated hint, and its body is meaningless.** A request
-must name `application/json` as its content type and present the
-`webhook_secret` configured in jobs.yaml, and a config with any webhook job must
-configure a non-empty secret. Refusing a config without one is part of the
-boundary. Even after authentication, safety comes from the commit comparison
+must name `application/json` as its content type and present a credential from
+the `HOOKS_SECRET` environment variable: `X-Webhook-Secret`,
+`Authorization: Bearer`, or GitHub's `X-Hub-Signature-256` HMAC over the raw
+body. A config with any webhook job requires a non-empty `HOOKS_SECRET`;
+startup refuses it otherwise, and `webhook_secret` in jobs.yaml is an unknown
+key. The body is read only to verify the GitHub signature, never to decide what
+work to do. Even after authentication, safety comes from the commit comparison
 being the only thing that authorises work, so a webhook can do no more than make
 the program ask git once. Keep it that way: authenticating the hint must not make
 it authoritative, or a second decision would slip in front of the only one that

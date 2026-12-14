@@ -4,8 +4,8 @@ log_dir: logs
 # Run output is kept this many days; a job may override both values.
 keep_run_logs: 30
 keep_event_logs: 90
-# Required when any job uses mode: webhook. Replace this before deploying.
-webhook_secret: change-me
+# A config with any mode: webhook job needs HOOKS_SECRET in the environment.
+# Do not put the secret in this file.
 
 jobs:
   - id: site

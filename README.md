@@ -79,8 +79,20 @@ paths that do not exist yet. Edit it and run `sudo ./run.sh start`. Give
 it an absolute `state_dir` if you are not sure: without one it lands under
 the config file's directory.
 
-Uninstalling keeps the config, the state directory and the logs. Deleting a file
-you hand-edited is not a guess a script should make.
+Uninstalling keeps the config, the environment file, the state directory and the
+logs. Deleting a file you hand-edited is not a guess a script should make.
+
+Webhook jobs read their secret from `HOOKS_SECRET`. The generated unit and the
+unit in `examples/` read that value from `/etc/hooksd/hooksd.env` when the file
+exists. Create it before deploying a config with a webhook job, and keep it
+readable only by root:
+
+    printf 'HOOKS_SECRET=%s\n' 'replace-with-a-long-random-secret' \
+      | sudo install -m 0600 /dev/stdin /etc/hooksd/hooksd.env
+
+`run.sh` loads the same file before it runs `--check`, so the check sees the
+environment the service will see. For a manual run, export `HOOKS_SECRET` in
+the shell that starts `hooksd`.
 
 ### By hand
 
@@ -127,7 +139,6 @@ working directory.
     log_dir: logs
     keep_run_logs: 30
     keep_event_logs: 90
-    webhook_secret: replace-with-a-long-random-secret
 
     jobs:
       - id: site
@@ -162,8 +173,12 @@ rest of the run. A single command can also be written inline.
 | `log_dir` | `<state_dir>/logs` | where run output and events live |
 | `keep_run_logs` | `30` | days of run output to keep, 0 disables pruning |
 | `keep_event_logs` | `90` | days of event log to keep, 0 disables pruning |
-| `webhook_secret` | required with a webhook job | shared secret checked on every webhook request |
 | `jobs` | required | list of jobs |
+
+The webhook secret is not a config key. Set `HOOKS_SECRET` in the environment.
+A config with any `mode: webhook` job refuses to start when `HOOKS_SECRET` is
+missing or blank. A `webhook_secret` key in the file is rejected as an unknown
+key.
 
 Per job:
 
@@ -184,9 +199,8 @@ Per job:
 | `keep_run_logs` | from config | override the run-log retention for this job |
 | `keep_event_logs` | from config | override the event retention for this job |
 
-A config with any `mode: webhook` job must set a non-empty top-level
-`webhook_secret`; startup refuses it otherwise. `poll` and `retry` may not be set
-on a webhook job, because it has no timer to use them.
+`poll` and `retry` may not be set on a webhook job, because it has no timer
+to use them.
 
 Unknown keys are an error, so a typo cannot silently do nothing.
 
@@ -263,21 +277,37 @@ Webhook-mode jobs are not polled and get no polling thread. With `serve`, a requ
 to `http://host:port/hook/<id>` wakes that job to check its remote. Poll-mode jobs
 reject webhooks.
 
-Every webhook request must carry the configured `webhook_secret`, either as
-`X-Webhook-Secret: <secret>` or `Authorization: Bearer <secret>`, and must use
-`Content-Type: application/json` (optional parameters such as `charset` are
-allowed). A missing or wrong secret answers `401 Unauthorized`; any other content
-type answers `415 Unsupported Media Type`; an unknown id or a poll-mode job answers
+The shared secret comes from the `HOOKS_SECRET` environment variable. Every
+webhook request must use `Content-Type: application/json` (optional parameters
+such as `charset` are allowed) and present one of these credentials:
+
+- GitHub's `X-Hub-Signature-256: sha256=<hex>` header, an HMAC-SHA256 of the raw
+  request body using `HOOKS_SECRET`. GitHub sends this when you set the webhook
+  secret in the repository settings.
+- `X-Webhook-Secret: <secret>` for direct requests.
+- `Authorization: Bearer <secret>` for direct requests.
+
+A missing or wrong credential answers `401 Unauthorized`; any other content type
+answers `415 Unsupported Media Type`; an unknown id or a poll-mode job answers
 `404 Not Found`; a known webhook job answers `202 Accepted`.
+
+To trigger from GitHub, add a webhook with the payload URL
+`https://your-host/hook/<job-id>`, Content type `application/json`, and the
+secret set to the same value as `HOOKS_SECRET`. A push to the watched branch
+makes GitHub deliver an event; the webhook wakes the job and the commit
+comparison decides whether commands run.
+
+To trigger by hand:
 
     curl -X POST http://127.0.0.1:8931/hook/docs \
       -H 'Content-Type: application/json' \
-      -H 'X-Webhook-Secret: replace-with-a-long-random-secret' \
-      -d '{"ref":"refs/heads/release"}'
+      -H "X-Webhook-Secret: $HOOKS_SECRET" \
+      -d '{}'
 
-The body is still ignored after authentication. The commit comparison stays the
-only thing that decides whether commands run, so even an authenticated request can
-do no more than make the daemon ask git once.
+The JSON body is ignored after authentication. The body is read only to verify a
+GitHub HMAC signature. The commit comparison stays the only thing that decides
+whether commands run, so even an authenticated request can do no more than make
+the daemon ask git once.
 
 ## Behaviour worth knowing
 

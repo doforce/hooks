@@ -7,7 +7,8 @@
 - Refuses a missing required field, or an empty `run`.
 - Refuses `clean` without `sync: checkout`.
 - Refuses an unknown `mode`, poll settings on a webhook job, and a webhook job
-  when `webhook_secret` is missing or empty.
+  when `HOOKS_SECRET` is missing or empty. Rejects `webhook_secret` in the config
+  as an unknown key.
 - Refuses a `dir` that does not exist, is not absolute, or is shared with another job.
 - Refuses `clean` when the state or log directory sits inside the job directory.
 - Accepts a valid config and prints the plan it will run.

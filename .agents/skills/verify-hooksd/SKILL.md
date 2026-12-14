@@ -107,7 +107,8 @@ Stable handles to drive on, all of them user-visible output rather than internal
   object per line in `<log_dir>/events/<date>.jsonl`, each carrying `job`,
   `dir` and `event` fields.
 - HTTP status from the webhook: `202` for a known webhook job, `401` for a
-  bad or missing secret, `415` for a non-JSON content type, `404` otherwise.
+  bad or missing secret or signature, `415` for a non-JSON content type, `404`
+  otherwise.
 
 Prefer asserting on those over exit codes alone, since exit 2 is a config
 rejection while exit 1 is a runtime failure.

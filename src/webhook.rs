@@ -1,11 +1,13 @@
 // Webhook triggers over a plain TCP listener.
 //
-// The body is ignored on purpose. Even an authenticated request only means
-// "check now", and the git commit comparison stays the only thing that decides
-// whether commands run. Authentication keeps strangers from making the daemon
-// ask git at all, and the JSON content-type requirement keeps the endpoint to
-// JSON webhook senders.
+// Even an authenticated request only means "check now", and the git commit
+// comparison stays the only thing that decides whether commands run. The body
+// is read only to verify GitHub's HMAC signature; its JSON payload is never
+// interpreted. Authentication keeps strangers from making the daemon ask git at
+// all, and the JSON content-type requirement keeps the endpoint to JSON
+// webhook senders.
 
+use crate::sha256::HmacSha256;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,8 +16,10 @@ use std::thread;
 use std::time::Duration;
 
 const MAX_HEAD: usize = 16 * 1024;
+const MAX_BODY: usize = 25 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SECRET_HEADER: &str = "x-webhook-secret";
+const SIGNATURE_HEADER: &str = "x-hub-signature-256";
 
 // Returns the job id from "/hook/<id>" or "/<id>". None means the path names no job.
 pub fn job_from_path(request_line: &str) -> Option<String> {
@@ -88,11 +92,54 @@ fn handle(mut stream: TcpStream, secret: String, on_hint: &dyn Fn(&str) -> bool)
         return respond(stream, 431, "headers too large\n");
     }
 
-    // Only the head is parsed as text. A JSON body may arrive in the same read
-    // and is intentionally ignored.
+    // Headers are parsed as text. The body is read only to verify GitHub's HMAC
+    // signature, and its JSON payload is still ignored after authentication.
+    let body_start = header_end + 4;
     let text = String::from_utf8_lossy(&head[..header_end]);
-    if !authorized(&text, &secret) {
-        return respond(stream, 401, "unauthorized\n");
+    let shared_ok = !secret.is_empty()
+        && presented_secret(&text)
+            .map(|presented| constant_time_eq(presented.as_bytes(), secret.as_bytes()))
+            .unwrap_or(false);
+
+    if !shared_ok {
+        if secret.is_empty() {
+            return respond(stream, 401, "unauthorized\n");
+        }
+        let Some(expected) = github_signature(&text) else {
+            return respond(stream, 401, "unauthorized\n");
+        };
+        let Some(length) = content_length(&text) else {
+            return respond(stream, 400, "content-length required\n");
+        };
+        if length > MAX_BODY {
+            return respond(stream, 413, "payload too large\n");
+        }
+        if header_value(&text, "expect")
+            .map(|value| value.eq_ignore_ascii_case("100-continue"))
+            .unwrap_or(false)
+        {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            stream.flush()?;
+        }
+
+        let mut mac = HmacSha256::new(secret.as_bytes());
+        let mut remaining = length;
+        let prefix = &head[body_start..];
+        let take = remaining.min(prefix.len());
+        mac.update(&prefix[..take]);
+        remaining -= take;
+        while remaining > 0 {
+            let want = remaining.min(buffer.len());
+            let read = stream.read(&mut buffer[..want])?;
+            if read == 0 {
+                return respond(stream, 400, "incomplete body\n");
+            }
+            mac.update(&buffer[..read]);
+            remaining -= read;
+        }
+        if !constant_time_eq(&mac.finish(), &expected) {
+            return respond(stream, 401, "unauthorized\n");
+        }
     }
     if !json_content_type(&text) {
         return respond(stream, 415, "content-type must be application/json\n");
@@ -144,13 +191,33 @@ fn presented_secret(head: &str) -> Option<&str> {
     }
 }
 
-fn authorized(head: &str, expected: &str) -> bool {
-    if expected.is_empty() {
-        return false;
+fn content_length(head: &str) -> Option<usize> {
+    header_value(head, "content-length")?.parse().ok()
+}
+
+// GitHub signs the raw body with HMAC-SHA256 and sends "sha256=<hex>".
+fn github_signature(head: &str) -> Option<[u8; 32]> {
+    let value = header_value(head, SIGNATURE_HEADER)?;
+    let (scheme, encoded) = value.split_once('=')?;
+    if !scheme.eq_ignore_ascii_case("sha256") || encoded.len() != 64 {
+        return None;
     }
-    match presented_secret(head) {
-        Some(presented) => constant_time_eq(presented.as_bytes(), expected.as_bytes()),
-        None => false,
+    let bytes = encoded.as_bytes();
+    let mut out = [0u8; 32];
+    for index in 0..32 {
+        let hi = hex_nibble(bytes[index * 2])?;
+        let lo = hex_nibble(bytes[index * 2 + 1])?;
+        out[index] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -171,6 +238,7 @@ fn respond(mut stream: TcpStream, status: u16, body: &str) -> std::io::Result<()
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         _ => "OK",
@@ -338,6 +406,92 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0, "rejected requests must not trigger a job");
+    }
+
+    fn github_request(path: &str, body: &str, signature: &str) -> String {
+        format!(
+            "POST {} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\nx-hub-signature-256: {}\r\ncontent-length: {}\r\n\r\n{}",
+            path,
+            signature,
+            body.len(),
+            body
+        )
+    }
+
+    #[test]
+    fn accepts_a_github_signature_over_the_body() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
+            *seen_for_hint.lock().expect("lock") += 1;
+            id == "site"
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let body = r#"{"zen":"Keep it logically awesome."}"#;
+        let signature = "sha256=c668be75df0875322f55152185fadce9336a1a2eb9f4f03ce2c60ca068fc635b";
+        let response = send(port, &github_request("/hook/site", body, signature));
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 1);
+    }
+
+    #[test]
+    fn rejects_a_github_signature_that_does_not_match_the_body() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
+            *seen_for_hint.lock().expect("lock") += 1;
+            true
+        });
+        let (port, stop, server) = start_server(SECRET, hint);
+
+        let body = r#"{"zen":"Keep it logically awesome."}"#;
+        let signature = "sha256=c668be75df0875322f55152185fadce9336a1a2eb9f4f03ce2c60ca068fc635b";
+        let tampered = r#"{"zen":"Keep it logically evil."}"#;
+        let response = send(port, &github_request("/hook/site", tampered, signature));
+        assert!(response.starts_with("HTTP/1.1 401"), "{}", response);
+
+        let wrong_key = "sha256=0000000000000000000000000000000000000000000000000000000000000000";
+        let response = send(port, &github_request("/hook/site", body, wrong_key));
+        assert!(response.starts_with("HTTP/1.1 401"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 0);
+    }
+
+    #[test]
+    fn streams_a_github_body_split_across_reads() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (port, stop, server) = start_server(SECRET, hint);
+        let body = "x".repeat(3000);
+        let mut mac = crate::sha256::HmacSha256::new(SECRET.as_bytes());
+        mac.update(body.as_bytes());
+        let digest: String = mac.finish().iter().map(|b| format!("{:02x}", b)).collect();
+        let request = github_request("/hook/site", &body, &format!("sha256={}", digest));
+        let response = send(port, &request);
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+    }
+
+    #[test]
+    fn a_github_request_still_requires_a_json_content_type() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
+        let (port, stop, server) = start_server(SECRET, hint);
+        let body = r#"{"zen":"Keep it logically awesome."}"#;
+        let request = format!(
+            "POST /hook/site HTTP/1.1\r\nhost: x\r\ncontent-type: text/plain\r\nx-hub-signature-256: sha256=c668be75df0875322f55152185fadce9336a1a2eb9f4f03ce2c60ca068fc635b\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let response = send(port, &request);
+        assert!(response.starts_with("HTTP/1.1 415"), "{}", response);
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
     }
 
     #[test]

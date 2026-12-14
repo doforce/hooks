@@ -5,11 +5,13 @@
 - Serves an HTTP listener with `serve`, default `127.0.0.1:8931`.
 - A webhook-mode job has no polling thread and is not probed at startup.
 - `POST /hook/<job-id>` wakes that webhook job; poll-mode jobs reject webhooks.
-- Requires `Content-Type: application/json` and the configured `webhook_secret`
-  in `X-Webhook-Secret` (or `Authorization: Bearer`).
-- Answers 202 for a known webhook job, 401 for a missing/wrong secret, 415 for a
-  non-JSON content type, and 404 for an unknown id or a poll-mode job.
-- Ignores the body: the hint never authorises work, only the commit comparison does.
+- Requires `Content-Type: application/json` and the secret from `HOOKS_SECRET`
+  in `X-Webhook-Secret`, `Authorization: Bearer`, or GitHub's
+  `X-Hub-Signature-256` HMAC over the raw body.
+- Answers 202 for a known webhook job, 401 for a missing/wrong credential, 415 for
+  a non-JSON content type, and 404 for an unknown id or a poll-mode job.
+- Reads the body only to verify the GitHub signature. The payload never authorises
+  work, only the commit comparison does.
 
 ## How to get to it (user POV)
 
@@ -25,7 +27,6 @@ Start the daemon in the background with the script, which waits for the
     cat >"$base/jobs.yaml" <<YAML
     state_dir: $base/state
     log_dir: $base/logs
-    webhook_secret: verify-secret
     jobs:
       - id: site
         url: $base/origin.git
@@ -34,6 +35,7 @@ Start the daemon in the background with the script, which waits for the
         mode: webhook
         run: "printf '%s\n' \"$(git rev-parse HEAD)\" > state.txt"
     YAML
+    export HOOKS_SECRET=verify-secret
     pid=$(.agents/skills/verify-hooksd/scripts/start-daemon.sh "$base" 127.0.0.1:8931)
 
     .agents/skills/verify-hooksd/scripts/push-change.sh "$base" v2 >/dev/null
@@ -43,6 +45,11 @@ Start the daemon in the background with the script, which waits for the
     curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8931/hook/nope \
       -H 'Content-Type: application/json' -H 'X-Webhook-Secret: verify-secret' -d '{}'
     # 404
+    body='{}'
+    signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$HOOKS_SECRET" -hex | sed 's/^.*= //')
+    curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8931/hook/site \
+      -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=$signature" -d "$body"
+    # 202
     sleep 2 && tail -1 "$base/site/state.txt"     # v2
 
     .agents/skills/verify-hooksd/scripts/stop-daemon.sh "$pid"
@@ -55,8 +62,8 @@ effect a few seconds later proves the webhook did it.
 - The listener binds an address, so two drives at once collide. Give each base
   dir its own port, or drive this feature alone.
 - A forged request is supposed to do nothing, and an authenticated one can only
-  make the daemon probe. Do not add body parsing or signature checks to make a
-  proof pass; the design is that the commit comparison is the only thing that
-  authorises work.
+  make the daemon probe. Do not parse the payload to choose a branch or commit;
+  the commit comparison is the only thing that authorises work. The body is read
+  only to verify the GitHub HMAC signature.
 - The daemon exits if the address is already taken, which `doctor.sh` reports as
   a failure rather than as a mysterious no-op.

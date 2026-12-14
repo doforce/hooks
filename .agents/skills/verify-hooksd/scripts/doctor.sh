@@ -33,8 +33,8 @@ if [ ! -d "$base" ]; then
 fi
 
 # 1. The binary is the one from this repo, not some other copy on PATH.
-# scripts/ -> verify-hooksd/ -> skills/ -> .agents/ -> repo root
-here=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
+# git knows the root from any depth; counting "/.." is how this got it wrong once.
+here=$(git -C "$(dirname -- "$0")" rev-parse --show-toplevel)
 binary=$here/target/release/hooksd
 if [ -x "$binary" ]; then
 	pass "binary $binary ($($binary --version 2>/dev/null || echo unreadable))"

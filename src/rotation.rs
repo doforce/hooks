@@ -8,15 +8,9 @@
 // Date directories make retention a directory delete instead of a scan over
 // thousands of files, and they are obvious to a human reading the tree.
 
-use crate::events::{day_stamp, EventLog};
+use crate::events::{clock_stamp, cutoff_stamp, day_stamp, EventLog};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-// Formats a unix second as HHMMSS in UTC, matching the date directories.
-pub fn clock_stamp(unix_seconds: u64) -> String {
-    let secs = unix_seconds % 86_400;
-    format!("{:02}{:02}{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
-}
 
 pub struct Rotation {
     log_dir: PathBuf,
@@ -50,8 +44,7 @@ impl Rotation {
         if keep_days == 0 {
             return Ok(0);
         }
-        // Keeping N days means today plus the N-1 days before it survive.
-        let cutoff = day_stamp(now_unix.saturating_sub((keep_days as u64 - 1) * 86_400));
+        let cutoff = cutoff_stamp(now_unix, keep_days);
         let job_dir = self.job_dir(job_id);
         let entries = match fs::read_dir(&job_dir) {
             Ok(entries) => entries,

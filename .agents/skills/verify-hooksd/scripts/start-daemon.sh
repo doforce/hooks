@@ -15,8 +15,8 @@ if [ -z "$base" ]; then
 	printf 'usage: start-daemon.sh <base-dir> [addr]\n' >&2
 	exit 2
 fi
-# scripts/ -> verify-hooksd/ -> skills/ -> .agents/ -> repo root
-here=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
+# git knows the root from any depth; counting "/.." is how this got it wrong once.
+here=$(git -C "$(dirname -- "$0")" rev-parse --show-toplevel)
 binary=$here/target/release/hooksd
 [ -x "$binary" ] || { printf 'start-daemon.sh: no binary, run cargo build --release\n' >&2; exit 1; }
 [ -f "$base/jobs.yaml" ] || { printf 'start-daemon.sh: no %s/jobs.yaml\n' "$base" >&2; exit 1; }

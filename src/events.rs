@@ -79,7 +79,7 @@ impl EventLog {
         if keep_days == 0 {
             return Ok(0);
         }
-        let cutoff = day_stamp(now_unix.saturating_sub((keep_days as u64 - 1) * 86_400));
+        let cutoff = cutoff_stamp(now_unix, keep_days);
         let mut rewritten = 0;
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -133,9 +133,7 @@ impl EventLog {
         if keep_days == 0 {
             return Ok(0);
         }
-        // Keeping N days means today plus the N-1 days before it survive, so the
-        // cutoff is the start of the oldest kept day.
-        let cutoff_day = day_stamp(now_unix.saturating_sub((keep_days as u64 - 1) * 86_400));
+        let cutoff_day = cutoff_stamp(now_unix, keep_days);
         let mut removed = 0;
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
@@ -166,11 +164,34 @@ impl EventLog {
     }
 }
 
+const SECONDS_PER_DAY: u64 = 86_400;
+
 // UTC date, so rotation does not depend on the host timezone.
+//
+// This module owns the conversion between days and seconds. Every retention
+// cutoff, directory name and file name goes through here, because the off-by-one
+// between "keep N days" and "N-1 days before today" is silent, and it was once
+// wrong in one of three copies.
 pub fn day_stamp(unix_seconds: u64) -> String {
-    let days = (unix_seconds / 86_400) as i64;
+    let days = (unix_seconds / SECONDS_PER_DAY) as i64;
     let (year, month, day) = civil_from_days(days);
     format!("{:04}-{:02}-{:02}", year, month, day)
+}
+
+// The oldest day a retention of keep_days still keeps, as a date stamp.
+//
+// Keeping N days means today plus the N-1 days before it, so the cutoff is the
+// start of the oldest kept day. A retention of 0 or 1 yields today, which makes
+// the caller's comparison keep nothing older than the current day.
+pub fn cutoff_stamp(now_unix: u64, keep_days: u32) -> String {
+    let back = keep_days.saturating_sub(1) as u64;
+    day_stamp(now_unix.saturating_sub(back * SECONDS_PER_DAY))
+}
+
+// HHMMSS in UTC, matching the date directories the stamp is written into.
+pub fn clock_stamp(unix_seconds: u64) -> String {
+    let secs = unix_seconds % SECONDS_PER_DAY;
+    format!("{:02}{:02}{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
 fn parse_day_stamp(text: &str) -> Option<(i64, u32, u32)> {

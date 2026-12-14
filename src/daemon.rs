@@ -120,6 +120,10 @@ impl Engine {
             return Cycle::new(Action::Unchanged, Some(sha), poll);
         }
 
+        // What was fully processed before this attempt. Every event about this
+        // change reports it, so a log reader can see old -> new in one line.
+        let previous = state.acked.clone();
+
         state.note_tip(&sha);
         if state.exhausted(job.max_attempts) {
             // Already reported when the limit was reached. Say nothing more until
@@ -131,7 +135,11 @@ impl Engine {
         // Fast-forward the working directory before running, when asked to.
         if let Sync::Checkout { clean } = job.sync {
             match crate::checkout::update(job, &sha, clean) {
-                Ok(()) => self.record(job, &state, Event::new("checkout").sha(&sha)),
+                Ok(()) => self.record(
+                    job,
+                    &state,
+                    Event::new("checkout").sha(&sha).previous(previous.as_deref()),
+                ),
                 Err(message) => {
                     state.attempts += 1;
                     let given_up = state.attempts >= job.max_attempts;
@@ -169,7 +177,11 @@ impl Engine {
                 self.record(
                     job,
                     &state,
-                    Event::new("success").sha(&sha).log(&log_path).timing(*duration),
+                    Event::new("success")
+                        .sha(&sha)
+                        .previous(previous.as_deref())
+                        .log(&log_path)
+                        .timing(*duration),
                 );
                 Cycle::new(Action::Ran(Outcome::Success { duration: *duration }), Some(sha), poll)
             }
@@ -190,7 +202,11 @@ impl Engine {
                     Outcome::Failed { duration, .. } | Outcome::TimedOut { duration } => Some(*duration),
                     _ => None,
                 };
-                let mut record = Event::new(event).sha(&sha).log(&log_path).code(code);
+                let mut record = Event::new(event)
+                    .sha(&sha)
+                    .previous(previous.as_deref())
+                    .log(&log_path)
+                    .code(code);
                 if let Some(duration) = duration {
                     record = record.timing(duration);
                 }
@@ -225,7 +241,7 @@ impl Engine {
             }
         };
         push_str("sha", event.sha);
-        push_str("prev", state.acked.as_deref());
+        push_str("prev", event.previous);
         push_str("log", event.log);
         push_str("detail", event.detail);
         if let Some(ms) = event.duration_ms {
@@ -251,6 +267,8 @@ impl Engine {
 pub struct Event<'a> {
     pub name: &'a str,
     pub sha: Option<&'a str>,
+    /// The commit that was fully processed before this event.
+    pub previous: Option<&'a str>,
     pub log: Option<&'a str>,
     pub detail: Option<&'a str>,
     pub duration_ms: Option<u128>,
@@ -259,7 +277,20 @@ pub struct Event<'a> {
 
 impl<'a> Event<'a> {
     pub fn new(name: &'a str) -> Event<'a> {
-        Event { name, sha: None, log: None, detail: None, duration_ms: None, code: None }
+        Event {
+            name,
+            sha: None,
+            previous: None,
+            log: None,
+            detail: None,
+            duration_ms: None,
+            code: None,
+        }
+    }
+
+    pub fn previous(mut self, previous: Option<&'a str>) -> Event<'a> {
+        self.previous = previous;
+        self
     }
 
     pub fn sha(mut self, sha: &'a str) -> Event<'a> {
@@ -606,6 +637,33 @@ mod tests {
             acked,
             "losing the branch must not erase history"
         );
+    }
+
+    #[test]
+    fn a_success_event_names_the_commit_it_replaced() {
+        // The failure this guards: prev was read after the state update, so every
+        // event claimed the new commit replaced itself.
+        let mut fixture = Fixture::new("prev");
+        let engine = fixture.engine();
+        let job = fixture.job(&["true"], 3);
+        engine.cycle(&job);
+        let first = Store::new(&fixture.base.join("state")).load("t").acked.expect("first acked");
+
+        fixture.commit("second");
+        fixture.push();
+        engine.cycle(&job);
+
+        let successes: Vec<Json> = fixture
+            .events()
+            .into_iter()
+            .filter(|e| e.get("event").and_then(|v| v.as_str()) == Some("success"))
+            .collect();
+        assert_eq!(successes.len(), 2, "two commits, two successes");
+        let second = &successes[1];
+        let prev = second.get("prev").and_then(|v| v.as_str()).expect("prev");
+        let sha = second.get("sha").and_then(|v| v.as_str()).expect("sha");
+        assert_eq!(prev, first, "prev must be the commit that was replaced");
+        assert_ne!(prev, sha, "prev must not be the new commit");
     }
 
     #[test]

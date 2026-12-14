@@ -110,8 +110,41 @@ format and is checked by the suite.
 
 ## Conventions
 
-- `cargo test` and `cargo clippy` are expected to pass clean, with no warnings.
 - Tests are named as sentences and assert behaviour, not implementation.
 - A test that needs a filesystem uses scratch space it owns and removes.
 - A comment explains why a decision was made, not what the line does.
-- Commits are `type(scope): subject`, with the reasoning in the body.
+- Commits are type(scope): subject, with the reasoning in the body.
+
+Every rule below is paired with the thing that fails when it is broken. A rule
+with nothing enforcing it is a rule that will decay, so the checker column is
+the real statement and the rule is its explanation.
+
+| rule | what enforces it |
+| --- | --- |
+| Converts days to seconds in one place only | check/day-arithmetic.sh |
+| Retention keeps N days as today plus N-1 | check/day-arithmetic.sh, plus the tests it guards |
+| A script finds the repository root from git, not by counting /.. | check/script-root.sh |
+| Tests, clippy and the rules above all pass | check.sh, and CI runs check.sh verbatim |
+
+Run everything with:
+
+    ./check.sh
+
+What the two checkers do not cover, and why, is worth knowing before trusting
+them. check/day-arithmetic.sh bans a literal, so a wrong day count expressed
+without 86400 still passes; the tests around retention are what catch that.
+check/script-root.sh bans one shape of path arithmetic, so a script that is
+wrong for a different reason still passes; the verification drive is what
+catches that.
+
+## When a rule cannot be checked
+
+Some rules are judgement and nothing fails when they are skipped: the webhook
+staying a hint, a service definition not being narrower than the configuration,
+git staying a subprocess. Those live in Invariants above with their failure
+modes spelled out, because the honest enforcement is that their failure mode is
+expensive to discover and cheap to read.
+
+Adding a rule that can be checked is preferred to writing a paragraph. If a
+mistake happens a second time, the fix is a checker, not a louder paragraph.
+

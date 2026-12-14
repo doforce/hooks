@@ -1,0 +1,19 @@
+name: check
+
+# Runs the same command the AGENTS.md rule table points at, so "it passes
+# locally" and "it passes in CI" cannot mean two different things.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: check
+        run: ./check.sh

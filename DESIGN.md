@@ -131,22 +131,23 @@ Running --非 0 或超时--> acked 不变 --> Backoff
 
 ## 配置
 
-无依赖就得自己解析。用 JSON 子集，允许 `//` 和 `#` 行注释。
+配置是人手写的，用 YAML。状态、事件、运行记录是程序写的，继续用 JSON，一行一条方便 grep。两种语法共用一个 `Value` 值树，所以不存在两套词汇。
 
-```jsonc
-{
-  "jobs": [
-    {
-      "id": "site-main",
-      "url": "git@github.com:me/site.git",
-      "branch": "main",
-      "dir": "/srv/site",
-      "poll": 30,
-      "timeout": 600,
-      "run": ["make build", "systemctl reload nginx"]
-    }
-  ]
-}
+```yaml
+state_dir: state
+log_dir: logs
+keep_run_logs: 30
+keep_event_logs: 90
+jobs:
+  - id: site-main
+    url: git@github.com:me/site.git
+    branch: main
+    dir: /srv/site
+    poll: 30
+    timeout: 600
+    run:
+      - make build
+      - systemctl reload nginx
 ```
 
 | 字段 | 必填 | 说明 |
@@ -155,10 +156,15 @@ Running --非 0 或超时--> acked 不变 --> Backoff
 | url | 是 | 原样传给 git，支持 ssh 与 https |
 | branch | 是 | 只写分支名，程序补 `refs/heads/` |
 | dir | 是 | 执行 cwd，启动时检查存在 |
-| run | 是 | 字符串或字符串数组，依次执行，任一非 0 中止 |
+| run | 是 | 字符串或列表，依次执行，任一非 0 中止 |
 | poll | 否 | 秒，默认 60，低于 5 报错 |
 | timeout | 否 | 秒，默认 1800 |
 | retry | 否 | 秒，默认 30 |
+| max_attempts | 否 | 默认 5，达到后停止重试并写 `gave_up` |
+| sync | 否 | `run` 或 `checkout`，默认 `run` |
+| clean | 否 | 仅 `checkout` 可用，先 `git clean -qxdf` |
+| keep_run_logs | 否 | 天，覆盖全局运行日志保留 |
+| keep_event_logs | 否 | 天，覆盖全局事件日志保留 |
 
 校验在边界做一次就够，内部代码信任类型：未知键报错（防拼写错误静默生效）、id 重复报错、run 为空报错、dir 不存在报错。实测这套校验能把配置错误挡在启动时。
 
@@ -166,13 +172,22 @@ Running --非 0 或超时--> acked 不变 --> Backoff
 
 | 需求 | 做法 | 代价 |
 | --- | --- | --- |
-| JSON 解析 | 手写递归下降，本机 130 行跑通 | 无大整数精度，无代理对合并，深度不设限要自己加 |
-| TOML/YAML 配置 | 不做 | 用户得写 JSON |
+| JSON 解析 | 手写递归下降，约 300 行 | 无大整数精度，深度上限 32 |
+| YAML 配置 | 手写子集解析器，约 250 行 | 不支持锚点、别名、标签、多文档，遇到就报错而不是猜 |
 | HTTP 服务端 | `TcpListener` + 头解析 | 不支持 chunked，不支持 keep-alive，够用 |
-| HTTP 客户端 | 不做 | 不能主动回调，C 形态要另说 |
-| 日志轮转 | 自己按大小切 | 或者直接交给 logrotate |
+| HTTP 客户端 | 不做 | 不能主动回调 |
+| 日志轮转 | 按天分目录，按天删 | 不做按大小切分 |
 | 文件监视 | 不做 | 用轮询，你要的就是远程变化 |
 | 加密验签 | 二期 | HMAC-SHA256 手写约 200 行 |
+
+## 日志轮转
+
+不依赖 logrotate。运行输出按 `logs/<job>/<日期>/<时刻>-<sha>.log` 落盘，事件按 `logs/events/<日期>.jsonl` 落盘，保留就是删目录。
+
+- 启动时清一次，此后每天日期变化时清一次，所以跑几周也不会漏。
+- `keep_run_logs: 2` 表示留下今天和昨天。
+- `keep_event_logs` 可逐作业覆盖。作业保留更短时，只从旧的事件文件里删掉它自己那几行，别的作业的历史不受影响。
+- 一天文件写满就关掉句柄再删，保证跨平台也能删掉。删之前先写临时文件再改名，崩溃不会截断历史。
 
 ## 已知的坑
 

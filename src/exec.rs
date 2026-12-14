@@ -97,7 +97,11 @@ impl Runner {
         let stamp = format!("{}-{}", now(), short(sha));
         let script = self.dir.join(format!("{}-{}.sh", job.id, stamp));
 
-        let mut body = String::from("#!/bin/sh\n");
+        // set -e is what makes "the first non-zero exit stops the rest" true.
+        // Without it the trailing "exit 0" wins, a failed deploy is reported as
+        // success, and the commit is recorded as done. That is the one outcome
+        // the whole design exists to prevent.
+        let mut body = String::from("#!/bin/sh\nset -e\n");
         for command in &job.commands {
             body.push_str(command);
             body.push('\n');
@@ -341,7 +345,10 @@ mod tests {
     #[test]
     fn stops_at_the_first_failure() {
         let base = temp_dir("stops");
-        let job = job("stops", &base, &["echo before", "exit 7", "echo after"], 30);
+        // A nested shell, because a bare "exit 7" would end the script itself
+        // and would pass even with set -e removed. This one returns to the
+        // script, so only set -e can stop the commands after it.
+        let job = job("stops", &base, &["echo before", "sh -c 'exit 7'", "echo after"], 30);
         let r = runner(&base);
         let report = r.run(&job, &"c".repeat(40), &base.join("logs")).expect("run");
         assert!(matches!(report.outcome, Outcome::Failed { code: Some(7), .. }), "{:?}", report.outcome);

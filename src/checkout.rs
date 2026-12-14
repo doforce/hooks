@@ -144,6 +144,8 @@ mod tests {
                 timeout: Duration::from_secs(60),
                 retry: Duration::from_secs(1),
                 max_attempts: 3,
+                keep_run_logs: None,
+                keep_event_logs: None,
             }
         }
 

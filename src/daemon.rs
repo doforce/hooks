@@ -6,7 +6,7 @@
 use crate::config::{Config, Job, Sync};
 use crate::events::EventLog;
 use crate::exec::{Outcome, Runner};
-use crate::json::Json;
+use crate::value::Value;
 use crate::probe::{self, Probe};
 use crate::state::{now, JobState, Store};
 use std::path::PathBuf;
@@ -61,7 +61,7 @@ impl Engine {
     pub fn new(config: &Config, interrupted: Arc<AtomicBool>, verbose: bool) -> std::io::Result<Engine> {
         let store = Store::new(&config.state_dir);
         store.ensure()?;
-        let events = EventLog::new(&config.state_dir);
+        let events = EventLog::new(&config.log_dir.join("events"));
         events.ensure()?;
         let runner = Runner::new(&config.state_dir, interrupted.clone())?;
         Ok(Engine {
@@ -82,7 +82,7 @@ impl Engine {
         Engine {
             store,
             runner: Runner::new(&config.state_dir, stop.clone()).expect("runner"),
-            events: EventLog::new(&config.state_dir),
+            events: EventLog::new(&config.log_dir.join("events")),
             log_dir: config.log_dir.clone(),
             verbose: true,
             stop,
@@ -97,6 +97,26 @@ impl Engine {
     // Anything a dead daemon left running gets killed before we start.
     pub fn reap(&self) {
         self.runner.reap_stale();
+    }
+
+    // Drops log files past their retention. Runs at startup and whenever the date
+    // changes, so a daemon that runs for weeks still cleans up.
+    pub fn prune_logs(
+        &self,
+        jobs: &[crate::rotation::JobRetention],
+        keep_event_days: u32,
+    ) -> crate::rotation::Summary {
+        let rotation = crate::rotation::Rotation::new(&self.log_dir);
+        let summary = rotation.prune_all(jobs, &self.events, keep_event_days, now());
+        if !summary.is_empty() {
+            eprintln!(
+                "hooksd: removed {} old run-log day(s), {} old event file(s), and trimmed {} event file(s) for jobs with shorter retention",
+                summary.run_days_removed,
+                summary.event_files_removed,
+                summary.event_files_partially_pruned
+            );
+        }
+        summary
     }
 
     pub fn cycle(&self, job: &Job) -> Cycle {
@@ -229,15 +249,15 @@ impl Engine {
     // Records are built field by field, so each call site states only what it knows.
     fn record(&self, job: &Job, state: &JobState, event: Event<'_>) {
         let mut fields = vec![
-            ("ts".to_string(), Json::Num(now() as f64)),
-            ("job".to_string(), Json::Str(job.id.clone())),
-            ("event".to_string(), Json::Str(event.name.to_string())),
-            ("attempt".to_string(), Json::Num(state.attempts as f64)),
-            ("max_attempts".to_string(), Json::Num(job.max_attempts as f64)),
+            ("ts".to_string(), Value::Num(now() as f64)),
+            ("job".to_string(), Value::Str(job.id.clone())),
+            ("event".to_string(), Value::Str(event.name.to_string())),
+            ("attempt".to_string(), Value::Num(state.attempts as f64)),
+            ("max_attempts".to_string(), Value::Num(job.max_attempts as f64)),
         ];
         let mut push_str = |key: &str, value: Option<&str>| {
             if let Some(value) = value {
-                fields.push((key.to_string(), Json::Str(value.to_string())));
+                fields.push((key.to_string(), Value::Str(value.to_string())));
             }
         };
         push_str("sha", event.sha);
@@ -245,15 +265,15 @@ impl Engine {
         push_str("log", event.log);
         push_str("detail", event.detail);
         if let Some(ms) = event.duration_ms {
-            fields.push(("duration_ms".to_string(), Json::Num(ms as f64)));
+            fields.push(("duration_ms".to_string(), Value::Num(ms as f64)));
         }
         if let Some(code) = event.code {
-            fields.push(("code".to_string(), Json::Num(code as f64)));
+            fields.push(("code".to_string(), Value::Num(code as f64)));
         }
-        let record = Json::Obj(fields);
+        let record = Value::Map(fields);
         if self.verbose {
             let mut line = String::new();
-            crate::json::write(&record, &mut line);
+            crate::value::write_json(&record, &mut line);
             eprintln!("{}", line);
         }
         if let Err(e) = self.events.append(&record) {
@@ -425,6 +445,8 @@ mod tests {
                 timeout: Duration::from_secs(30),
                 retry: Duration::from_secs(1),
                 max_attempts,
+                keep_run_logs: None,
+                keep_event_logs: None,
             }
         }
 
@@ -432,7 +454,9 @@ mod tests {
             Config {
                 state_dir: self.base.join("state"),
                 log_dir: self.base.join("logs"),
-                jobs: vec![],
+                keep_run_logs: 30,
+                keep_event_logs: 90,
+                jobs: Vec::new(),
             }
         }
 
@@ -451,8 +475,8 @@ mod tests {
                 .unwrap_or(0)
         }
 
-        fn events(&self) -> Vec<Json> {
-            let dir = self.base.join("state");
+        fn events(&self) -> Vec<Value> {
+            let dir = self.base.join("logs").join("events");
             let mut out = Vec::new();
             if let Ok(entries) = fs::read_dir(&dir) {
                 for entry in entries.flatten() {
@@ -538,14 +562,15 @@ mod tests {
         let engine = fixture.engine();
         let job = fixture.job(&["echo hello"], 3);
         engine.cycle(&job);
-        let logs: Vec<String> = fs::read_dir(fixture.base.join("logs"))
-            .expect("logs")
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        assert_eq!(logs.len(), 1);
-        assert!(logs[0].starts_with("t-"), "{:?}", logs);
-        let text = fs::read_to_string(fixture.base.join("logs").join(&logs[0])).expect("read");
+        // <log_dir>/<job>/<date>/<time>-<sha>.log
+        let job_dir = fixture.base.join("logs").join("t");
+        let days: Vec<_> = fs::read_dir(&job_dir).expect("job log dir").flatten().collect();
+        assert_eq!(days.len(), 1, "one date directory");
+        let files: Vec<_> = fs::read_dir(days[0].path()).expect("day dir").flatten().collect();
+        assert_eq!(files.len(), 1, "one run log");
+        let name = files[0].file_name().to_string_lossy().to_string();
+        assert!(name.ends_with(".log"), "{:?}", name);
+        let text = fs::read_to_string(files[0].path()).expect("read");
         assert!(text.contains("hello"));
     }
 
@@ -653,7 +678,7 @@ mod tests {
         fixture.push();
         engine.cycle(&job);
 
-        let successes: Vec<Json> = fixture
+        let successes: Vec<Value> = fixture
             .events()
             .into_iter()
             .filter(|e| e.get("event").and_then(|v| v.as_str()) == Some("success"))

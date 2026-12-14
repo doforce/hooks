@@ -3,7 +3,8 @@
 // One file per job, written atomically (temp file then rename), so no two actors
 // ever write the same file and a crash mid-write cannot corrupt a record.
 
-use crate::json::{self, Json};
+use crate::json;
+use crate::value::Value;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,16 +42,16 @@ impl JobState {
         self.attempts >= max_attempts
     }
 
-    pub fn to_json(&self) -> Json {
-        Json::Obj(vec![
+    pub fn to_json(&self) -> Value {
+        Value::Map(vec![
             ("acked".to_string(), opt_str(&self.acked)),
-            ("attempts".to_string(), Json::Num(self.attempts as f64)),
+            ("attempts".to_string(), Value::Num(self.attempts as f64)),
             ("failed_sha".to_string(), opt_str(&self.failed_sha)),
-            ("updated_at".to_string(), Json::Num(self.updated_at as f64)),
+            ("updated_at".to_string(), Value::Num(self.updated_at as f64)),
         ])
     }
 
-    pub fn from_json(value: &Json) -> Result<JobState, String> {
+    pub fn from_json(value: &Value) -> Result<JobState, String> {
         let acked = optional_string(value, "acked")?;
         let failed_sha = optional_string(value, "failed_sha")?;
         let attempts = match value.get("attempts") {
@@ -65,16 +66,16 @@ impl JobState {
     }
 }
 
-fn opt_str(value: &Option<String>) -> Json {
+fn opt_str(value: &Option<String>) -> Value {
     match value {
-        Some(s) => Json::Str(s.clone()),
-        None => Json::Null,
+        Some(s) => Value::Str(s.clone()),
+        None => Value::Null,
     }
 }
 
-fn optional_string(value: &Json, key: &str) -> Result<Option<String>, String> {
+fn optional_string(value: &Value, key: &str) -> Result<Option<String>, String> {
     match value.get(key) {
-        Some(Json::Str(s)) => Ok(Some(s.clone())),
+        Some(Value::Str(s)) => Ok(Some(s.clone())),
         Some(v) if v.is_null() => Ok(None),
         Some(other) => Err(format!("{} must be a string, got {:?}", key, other)),
         None => Ok(None),
@@ -128,7 +129,7 @@ impl Store {
         let mut state = state.clone();
         state.updated_at = now();
         let mut text = String::new();
-        json::write(&state.to_json(), &mut text);
+        crate::value::write_json(&state.to_json(), &mut text);
         text.push('\n');
         write_atomic(&self.path(id), text.as_bytes())
     }

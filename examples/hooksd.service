@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.json serve 127.0.0.1:8931
+ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.yaml serve 127.0.0.1:8931
 Restart=on-failure
 RestartSec=5
 # The daemon writes only under state_dir, which the config names.

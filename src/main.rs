@@ -9,10 +9,13 @@ mod events;
 mod exec;
 mod json;
 mod probe;
+mod rotation;
 mod state;
 #[cfg(test)]
 mod testutil;
+mod value;
 mod webhook;
+mod yaml;
 
 use daemon::WakeTable;
 use std::fs::OpenOptions;
@@ -108,6 +111,7 @@ fn run(options: cli::Cli) -> ExitCode {
         bridge_stop.store(true, Ordering::SeqCst);
     });
     engine.reap();
+    engine.prune_logs(&retention(&config), config.keep_event_logs);
 
     let code = match options.mode.clone() {
         cli::Mode::Once => {
@@ -126,6 +130,19 @@ fn run(options: cli::Cli) -> ExitCode {
         cli::Mode::Check => unreachable!("check returns above"),
     };
     code
+}
+
+// Per-job retention, falling back to the config defaults.
+fn retention(config: &config::Config) -> Vec<rotation::JobRetention> {
+    config
+        .jobs
+        .iter()
+        .map(|job| rotation::JobRetention {
+            id: job.id.clone(),
+            keep_run_days: job.keep_run_logs.unwrap_or(config.keep_run_logs),
+            keep_event_days: job.keep_event_logs,
+        })
+        .collect()
 }
 
 fn watch(config: &config::Config, engine: Arc<daemon::Engine>, addr: Option<String>) -> ExitCode {
@@ -155,6 +172,25 @@ fn watch(config: &config::Config, engine: Arc<daemon::Engine>, addr: Option<Stri
             }
         })
     });
+
+    // Housekeeping loop: prune once a day, when the calendar date changes.
+    let mut last_pruned = crate::events::day_stamp(crate::state::now());
+    {
+        let config = config.clone();
+        let engine = engine.clone();
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let jobs_keep = retention(&config);
+            while !stop.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_secs(30));
+                let today = crate::events::day_stamp(crate::state::now());
+                if today != last_pruned {
+                    last_pruned = today.clone();
+                    engine.prune_logs(&jobs_keep, config.keep_event_logs);
+                }
+            }
+        });
+    }
 
     // Wait for a signal. The loops notice the same flag and wind down on their own.
     while !stop.load(Ordering::SeqCst) {

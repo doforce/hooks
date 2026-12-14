@@ -1,63 +1,12 @@
-// Minimal JSON reader/writer. No dependencies on purpose.
+// JSON syntax. Turns text into the shared Value tree.
 //
-// Supported: object, array, string (with \u escapes and surrogate pairs), number,
-// true, false, null. Tolerates // and # line comments so config files can be annotated.
+// The daemon writes JSON itself (state, events, run records) and reads it back, so
+// this parser is the only JSON reader in the program. Comments are tolerated
+// because state files are occasionally hand-inspected and edited.
 
-use std::fmt::Write as _;
+use crate::value::Value;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    pub fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
-            _ => None,
-        }
-    }
-
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Json::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn as_array(&self) -> Option<&[Json]> {
-        match self {
-            Json::Arr(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    pub fn is_null(&self) -> bool {
-        matches!(self, Json::Null)
-    }
-}
-
-pub fn parse(text: &str) -> Result<Json, String> {
+pub fn parse(text: &str) -> Result<Value, String> {
     let mut p = Parser { bytes: text.as_bytes(), at: 0, depth: 0 };
     let value = p.value()?;
     p.skip_space();
@@ -65,63 +14,6 @@ pub fn parse(text: &str) -> Result<Json, String> {
         return Err(format!("trailing input at byte {}", p.at));
     }
     Ok(value)
-}
-
-// Compact one-line form. Used for the state file and for JSONL event records.
-pub fn write(value: &Json, out: &mut String) {
-    match value {
-        Json::Null => out.push_str("null"),
-        Json::Bool(true) => out.push_str("true"),
-        Json::Bool(false) => out.push_str("false"),
-        Json::Num(n) => {
-            if n.fract() == 0.0 && n.abs() < 1e15 {
-                let _ = write!(out, "{}", *n as i64);
-            } else {
-                let _ = write!(out, "{}", n);
-            }
-        }
-        Json::Str(s) => write_str(s, out),
-        Json::Arr(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write(item, out);
-            }
-            out.push(']');
-        }
-        Json::Obj(fields) => {
-            out.push('{');
-            for (i, (k, v)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_str(k, out);
-                out.push(':');
-                write(v, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn write_str(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 const MAX_DEPTH: usize = 32;
@@ -162,23 +54,23 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn value(&mut self) -> Result<Json, String> {
+    fn value(&mut self) -> Result<Value, String> {
         self.skip_space();
         match self.peek() {
             Some(b'{') => self.object(),
             Some(b'[') => self.array(),
-            Some(b'"') => Ok(Json::Str(self.string()?)),
+            Some(b'"') => Ok(Value::Str(self.string()?)),
             Some(b't') => {
                 self.expect("true")?;
-                Ok(Json::Bool(true))
+                Ok(Value::Bool(true))
             }
             Some(b'f') => {
                 self.expect("false")?;
-                Ok(Json::Bool(false))
+                Ok(Value::Bool(false))
             }
             Some(b'n') => {
                 self.expect("null")?;
-                Ok(Json::Null)
+                Ok(Value::Null)
             }
             Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
             Some(c) => Err(format!("unexpected {:?} at byte {}", c as char, self.at)),
@@ -194,7 +86,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn object(&mut self) -> Result<Json, String> {
+    fn object(&mut self) -> Result<Value, String> {
         self.enter()?;
         self.at += 1;
         let mut fields = Vec::new();
@@ -202,7 +94,7 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'}') {
             self.at += 1;
             self.depth -= 1;
-            return Ok(Json::Obj(fields));
+            return Ok(Value::Map(fields));
         }
         loop {
             self.skip_space();
@@ -220,14 +112,14 @@ impl<'a> Parser<'a> {
                 Some(b'}') => {
                     self.at += 1;
                     self.depth -= 1;
-                    return Ok(Json::Obj(fields));
+                    return Ok(Value::Map(fields));
                 }
                 _ => return Err(format!("expected ',' or '}}' at byte {}", self.at)),
             }
         }
     }
 
-    fn array(&mut self) -> Result<Json, String> {
+    fn array(&mut self) -> Result<Value, String> {
         self.enter()?;
         self.at += 1;
         let mut items = Vec::new();
@@ -235,7 +127,7 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b']') {
             self.at += 1;
             self.depth -= 1;
-            return Ok(Json::Arr(items));
+            return Ok(Value::Seq(items));
         }
         loop {
             items.push(self.value()?);
@@ -245,7 +137,7 @@ impl<'a> Parser<'a> {
                 Some(b']') => {
                     self.at += 1;
                     self.depth -= 1;
-                    return Ok(Json::Arr(items));
+                    return Ok(Value::Seq(items));
                 }
                 _ => return Err(format!("expected ',' or ']' at byte {}", self.at)),
             }
@@ -281,7 +173,6 @@ impl<'a> Parser<'a> {
                         b'u' => {
                             let hi = self.hex4()?;
                             let code = if (0xD800..0xDC00).contains(&hi) {
-                                let save = self.at;
                                 if self.bytes[self.at..].starts_with(b"\\u") {
                                     self.at += 2;
                                     let lo = self.hex4()?;
@@ -290,7 +181,6 @@ impl<'a> Parser<'a> {
                                     }
                                     0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
                                 } else {
-                                    self.at = save;
                                     return Err("lone high surrogate".to_string());
                                 }
                             } else {
@@ -300,9 +190,7 @@ impl<'a> Parser<'a> {
                                 .ok_or_else(|| format!("\\u{:04x} is not a character", code))?;
                             out.push(ch);
                         }
-                        other => {
-                            return Err(format!("unknown escape \\{}", other as char));
-                        }
+                        other => return Err(format!("unknown escape \\{}", other as char)),
                     }
                 }
                 c if c < 0x80 => {
@@ -337,7 +225,7 @@ impl<'a> Parser<'a> {
         Ok(code)
     }
 
-    fn number(&mut self) -> Result<Json, String> {
+    fn number(&mut self) -> Result<Value, String> {
         let start = self.at;
         if self.peek() == Some(b'-') {
             self.at += 1;
@@ -351,7 +239,7 @@ impl<'a> Parser<'a> {
         }
         let text = std::str::from_utf8(&self.bytes[start..self.at]).expect("ascii");
         text.parse::<f64>()
-            .map(Json::Num)
+            .map(Value::Num)
             .map_err(|_| format!("{:?} is not a number", text))
     }
 }
@@ -359,27 +247,28 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::write_json;
 
-    fn parse_ok(text: &str) -> Json {
+    fn parse_ok(text: &str) -> Value {
         parse(text).expect("should parse")
     }
 
     #[test]
     fn parses_scalars() {
-        assert_eq!(parse_ok("null"), Json::Null);
-        assert_eq!(parse_ok(" true "), Json::Bool(true));
-        assert_eq!(parse_ok("-12"), Json::Num(-12.0));
-        assert_eq!(parse_ok("1.5e3"), Json::Num(1500.0));
-        assert_eq!(parse_ok("\"hi\""), Json::Str("hi".to_string()));
+        assert_eq!(parse_ok("null"), Value::Null);
+        assert_eq!(parse_ok(" true "), Value::Bool(true));
+        assert_eq!(parse_ok("-12"), Value::Num(-12.0));
+        assert_eq!(parse_ok("1.5e3"), Value::Num(1500.0));
+        assert_eq!(parse_ok("\"hi\""), Value::Str("hi".to_string()));
     }
 
     #[test]
     fn parses_nested_structures() {
         let v = parse_ok(r#"{"jobs": [{"id": "a", "run": ["x", "y"]}]}"#);
-        let jobs = v.get("jobs").and_then(|j| j.as_array()).expect("jobs array");
+        let jobs = v.get("jobs").and_then(|j| j.as_seq()).expect("jobs");
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].get("id").and_then(|i| i.as_str()), Some("a"));
-        let run = jobs[0].get("run").and_then(|r| r.as_array()).expect("run array");
+        let run = jobs[0].get("run").and_then(|r| r.as_seq()).expect("run");
         assert_eq!(run.len(), 2);
         assert_eq!(run[1].as_str(), Some("y"));
     }
@@ -395,15 +284,15 @@ mod tests {
     #[test]
     fn decodes_escapes_and_surrogates() {
         assert!(parse(r#""a\q""#).is_err());
-        assert_eq!(parse_ok(r#""a\nb""#), Json::Str("a\nb".to_string()));
-        assert_eq!(parse_ok(r#""\u00e9""#), Json::Str("é".to_string()));
-        assert_eq!(parse_ok(r#""\ud83d\ude00""#), Json::Str("😀".to_string()));
+        assert_eq!(parse_ok(r#""a\nb""#), Value::Str("a\nb".to_string()));
+        assert_eq!(parse_ok(r#""\u00e9""#), Value::Str("é".to_string()));
+        assert_eq!(parse_ok(r#""\ud83d\ude00""#), Value::Str("😀".to_string()));
         assert!(parse(r#""\ud83d""#).is_err());
     }
 
     #[test]
     fn keeps_utf8_bytes_intact() {
-        assert_eq!(parse_ok("\"中文 ✓\""), Json::Str("中文 ✓".to_string()));
+        assert_eq!(parse_ok("\"中文 ✓\""), Value::Str("中文 ✓".to_string()));
     }
 
     #[test]
@@ -429,20 +318,11 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_through_writer() {
+    fn round_trips_through_the_writer() {
         let original = r#"{"a":[1,2,{"b":"x\ny"}],"c":true,"d":null}"#;
         let value = parse_ok(original);
         let mut out = String::new();
-        write(&value, &mut out);
+        write_json(&value, &mut out);
         assert_eq!(parse_ok(&out), value);
-        assert!(!out.contains('\n'));
-    }
-
-    #[test]
-    fn writes_control_characters_safely() {
-        let mut out = String::new();
-        write(&Json::Str("a\u{1}b\"c".to_string()), &mut out);
-        assert_eq!(out, r#""a\u0001b\"c""#);
-        assert_eq!(parse_ok(&out).as_str(), Some("a\u{1}b\"c"));
     }
 }

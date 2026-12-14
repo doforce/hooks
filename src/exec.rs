@@ -6,7 +6,8 @@
 // be cleaned up by the next start.
 
 use crate::config::Job;
-use crate::json::{self, Json};
+use crate::json;
+use crate::value::Value;
 use crate::state::{now, write_atomic};
 use std::fs;
 use std::io::Write;
@@ -89,9 +90,11 @@ impl Runner {
     }
 
     pub fn run(&self, job: &Job, sha: &str, log_dir: &Path) -> std::io::Result<RunReport> {
-        fs::create_dir_all(log_dir)?;
+        // Output lives in <log_dir>/<job>/<date>/<time>-<sha>.log so retention is a
+        // directory delete and a human can see which day a run belongs to.
+        let rotation = crate::rotation::Rotation::new(log_dir);
+        let log = rotation.run_log_path(&job.id, now(), sha)?;
         let stamp = format!("{}-{}", now(), short(sha));
-        let log = log_dir.join(format!("{}-{}.log", job.id, stamp));
         let script = self.dir.join(format!("{}-{}.sh", job.id, stamp));
 
         let mut body = String::from("#!/bin/sh\n");
@@ -202,7 +205,7 @@ fn short(sha: &str) -> &str {
 
 fn escape(text: &str) -> String {
     let mut out = String::new();
-    json::write(&Json::Str(text.to_string()), &mut out);
+    crate::value::write_json(&Value::Str(text.to_string()), &mut out);
     out.trim_matches('"').to_string()
 }
 
@@ -300,6 +303,8 @@ mod tests {
             timeout: Duration::from_secs(timeout),
             retry: Duration::from_secs(1),
             max_attempts: 3,
+            keep_run_logs: None,
+            keep_event_logs: None,
         }
     }
 

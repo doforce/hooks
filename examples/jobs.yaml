@@ -1,0 +1,29 @@
+# hooksd job definitions. Paths are relative to this file unless absolute.
+state_dir: state
+log_dir: logs
+# Run output is kept this many days; a job may override both values.
+keep_run_logs: 30
+keep_event_logs: 90
+
+jobs:
+  - id: site
+    url: git@github.com:me/site.git
+    branch: main
+    dir: /srv/site
+    sync: checkout
+    clean: false
+    poll: 30
+    timeout: 600
+    retry: 60
+    max_attempts: 3
+    keep_run_logs: 7
+    run:
+      - npm ci
+      - npm run build
+      - systemctl reload nginx
+
+  - id: docs
+    url: https://github.com/me/docs.git
+    branch: release
+    dir: /srv/docs
+    run: "make publish"

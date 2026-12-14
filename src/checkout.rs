@@ -1,14 +1,17 @@
 // Bringing a working directory up to a branch tip.
 //
-// Only fast-forward moves are taken, and the update happens in the directory the
-// job already points at, so a job's commands run against the code they describe.
+// The job owns one branch in the directory it points at, and moves that branch
+// forward. It is not a detached HEAD: a directory left behind at a fixed commit
+// is how the operator's own branch ends up at an old commit with their new
+// commits reachable only through a reflog.
+//
+// "git pull" is what an operator would type, and this is the same thing spelled
+// out: fetch the branch, check it out, fast-forward it. Spelled out because the
+// checks below are the part worth keeping out of someone's shell.
 
 use crate::config::Job;
 use std::process::{Command, Stdio};
 
-// Fetches the branch tip and moves the work tree to it. Fails loudly rather than
-// half-updating: either the directory ends at the requested commit or it is
-// reported as unchanged.
 pub fn update(job: &Job, sha: &str, clean: bool) -> Result<(), String> {
     if !job.dir.exists() {
         return Err(format!("directory {} does not exist", job.dir.display()));
@@ -29,15 +32,17 @@ pub fn update(job: &Job, sha: &str, clean: bool) -> Result<(), String> {
         git(job, &["remote", "add", "origin", &job.url])?;
     }
 
-    // A shallow single-branch fetch keeps the directory small. Depth is applied
-    // only when the repository is not already deep, so this is a no-op for a
-    // full clone the user made themselves.
-    git(job, &["fetch", "-q", "--prune", "origin", &job.branch])?;
+    // A refspec, not a bare branch name, so FETCH_HEAD names the remote ref that
+    // was asked for. A bare name leaves FETCH_HEAD ambiguously recorded when a
+    // tag of the same name exists, and the tip read next would be the tag.
+    let refspec = format!("refs/heads/{}:{}", job.branch, tracking(&job.branch));
+    git(job, &["fetch", "-q", "--prune", "origin", &refspec])?;
 
     let target = git(job, &["rev-parse", "FETCH_HEAD"])?;
     let target = target.trim().to_string();
     if target != sha {
-        // The remote moved between the probe and the fetch. Use what we fetched.
+        // The remote moved between the probe and the fetch. Use what we fetched,
+        // because this is the commit sitting on disk.
         eprintln!(
             "hooksd: {}: fetched {} but probed {}",
             job.id,
@@ -46,9 +51,48 @@ pub fn update(job: &Job, sha: &str, clean: bool) -> Result<(), String> {
         );
     }
 
-    // Detached checkout: the job sees a fixed commit, and a user's branch name is
-    // never moved out from under them.
-    git(job, &["checkout", "-q", "--detach", &target])?;
+    // The branch may have local commits the remote lacks. Moving it to the remote
+    // tip would make those commits unreachable except through the reflog, which is
+    // the state this function exists to avoid, so refuse instead. Merging them
+    // would be a different program: it has to decide what a conflicted deploy
+    // means, and it would leave a merge commit the next poll cannot reproduce.
+    let local = read_branch(job, &job.branch);
+    if let Some(local) = local.as_deref() {
+        if local != target && !is_ancestor(job, local, &target)? {
+            return Err(format!(
+                "branch {} in {} has commit {} that the remote does not have; \
+move it into the remote or delete it, then this job can follow it again",
+                job.branch,
+                job.dir.display(),
+                &local[..short(local)]
+            ));
+        }
+    }
+
+    // Check out the branch before moving it. On a branch that is already checked
+    // out, "git branch -f" refuses to move it, so the fast-forward has to go
+    // through the work tree itself. That also keeps the checked-out files exactly
+    // the commit they claim to be.
+    let named = format!("refs/heads/{}", job.branch);
+    let current = git(job, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+    if current.trim() != named {
+        git(job, &["checkout", "-q", &job.branch])?;
+    }
+
+    // Fast-forward only. A branch that is behind moves; one that has diverged was
+    // refused above; one that is ahead cannot happen, because its commits would
+    // not be ancestors of the target.
+    match git(job, &["merge", "-q", "--ff-only", &target]) {
+        Ok(_) => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot fast-forward {} to {}: {}",
+                job.branch,
+                &target[..short(&target)],
+                e
+            ))
+        }
+    }
 
     if clean {
         // Remove ignored and untracked files so a build cannot reuse stale output.
@@ -56,6 +100,36 @@ pub fn update(job: &Job, sha: &str, clean: bool) -> Result<(), String> {
         git(job, &["clean", "-qxdf"])?;
     }
     Ok(())
+}
+
+fn tracking(branch: &str) -> String {
+    format!("refs/remotes/origin/{}", branch)
+}
+
+// The commit a local branch points at, or None when there is no such branch.
+fn read_branch(job: &Job, branch: &str) -> Option<String> {
+    git(job, &["rev-parse", "-q", "--verify", &format!("refs/heads/{}", branch)])
+        .ok()
+        .map(|out| out.trim().to_string())
+        .filter(|sha| !sha.is_empty())
+}
+
+fn is_ancestor(job: &Job, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .current_dir(&job.dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git merge-base: {}", e))?;
+    match status.status.code() {
+        Some(0) => Ok(true),
+        // 1 is the answer "no", which is a fact rather than a failure to ask.
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            Err(stderr.lines().next().unwrap_or("merge-base failed").to_string())
+        }
+    }
 }
 
 fn short(sha: &str) -> usize {
@@ -152,6 +226,21 @@ mod tests {
         fn head(&self) -> String {
             head_of(&self.dir)
         }
+
+        // The branch the directory is on, or None when HEAD is detached. This is
+        // the assertion the old design could not make.
+        fn current_branch(&self) -> Option<String> {
+            let out = Command::new("git")
+                .args(["symbolic-ref", "-q", "--short", "HEAD"])
+                .current_dir(&self.dir)
+                .output()
+                .expect("symbolic-ref");
+            if out.status.success() {
+                Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            } else {
+                None
+            }
+        }
     }
 
     fn utf8(p: &Path) -> &str {
@@ -190,12 +279,17 @@ mod tests {
     }
 
     #[test]
-    fn creates_the_repository_and_checks_out_the_tip() {
+    fn creates_the_repository_and_checks_out_the_branch() {
         let fixture = Fixture::new("create");
         let job = fixture.job(false);
         let sha = remote_head(&fixture.remote);
         update(&job, &sha, false).expect("update");
         assert_eq!(fixture.head(), sha);
+        assert_eq!(
+            fixture.current_branch().as_deref(),
+            Some("main"),
+            "the directory is on the branch it follows, not on a fixed commit"
+        );
         assert_eq!(
             fs::read_to_string(fixture.dir.join("a.txt")).expect("read").trim(),
             "one"
@@ -212,6 +306,7 @@ mod tests {
         let sha = remote_head(&fixture.remote);
         update(&job, &sha, false).expect("second");
         assert_eq!(fixture.head(), sha);
+        assert_eq!(fixture.current_branch().as_deref(), Some("main"));
         assert_eq!(
             fs::read_to_string(fixture.dir.join("a.txt")).expect("read").trim(),
             "two"
@@ -226,6 +321,47 @@ mod tests {
         update(&job, &sha, false).expect("first");
         update(&job, &sha, false).expect("second");
         assert_eq!(fixture.head(), sha);
+        assert_eq!(fixture.current_branch().as_deref(), Some("main"));
+    }
+
+    // The failure this guards: a deploy directory left on a detached HEAD, so the
+    // operator's own commits pile up outside every branch and only the reflog
+    // remembers them.
+    #[test]
+    fn a_directory_sitting_on_a_fixed_commit_is_moved_onto_the_branch() {
+        let mut fixture = Fixture::new("detached");
+        let job = fixture.job(false);
+        update(&job, &remote_head(&fixture.remote), false).expect("first");
+        run(&fixture.dir, &["checkout", "-q", "--detach", "HEAD"]);
+        assert_eq!(fixture.current_branch(), None, "detached to begin with");
+
+        fixture.commit("two");
+        fixture.push();
+        let sha = remote_head(&fixture.remote);
+        update(&job, &sha, false).expect("update from a detached directory");
+        assert_eq!(fixture.current_branch().as_deref(), Some("main"));
+        assert_eq!(fixture.head(), sha);
+    }
+
+    // Moving the branch would strand these commits, so the update stops and says
+    // so. The alternative, a silent reset, is how work gets lost.
+    #[test]
+    fn a_local_commit_the_remote_lacks_stops_the_update() {
+        let mut fixture = Fixture::new("ahead");
+        let job = fixture.job(false);
+        update(&job, &remote_head(&fixture.remote), false).expect("first");
+
+        fs::write(fixture.dir.join("local.txt"), "mine\n").expect("write");
+        run(&fixture.dir, &["add", "."]);
+        run(&fixture.dir, &["commit", "-qm", "local only"]);
+        let local = fixture.head();
+
+        fixture.commit("two");
+        fixture.push();
+        let err = update(&job, &remote_head(&fixture.remote), false).unwrap_err();
+        assert!(err.contains("does not have"), "{}", err);
+        assert_eq!(fixture.head(), local, "the local commit is still where it was");
+        assert_eq!(fixture.current_branch().as_deref(), Some("main"));
     }
 
     #[test]
@@ -281,5 +417,26 @@ mod tests {
         let sha = remote_head(&fixture.remote);
         update(&job, &sha, false).expect("second");
         assert_eq!(fixture.head(), sha);
+        assert_eq!(fixture.current_branch().as_deref(), Some("main"));
+    }
+
+    // A branch that is behind the remote must still move forward, which is the
+    // case a checked-out branch makes awkward for "git branch -f".
+    #[test]
+    fn a_branch_behind_the_remote_is_fast_forwarded() {
+        let mut fixture = Fixture::new("behind");
+        let job = fixture.job(false);
+        update(&job, &remote_head(&fixture.remote), false).expect("first");
+        // Move the local branch back to a commit the remote also has.
+        let first = fixture.head();
+        fixture.commit("two");
+        fixture.push();
+        run(&fixture.dir, &["reset", "-q", "--hard", &first]);
+        assert_eq!(fixture.head(), first);
+
+        let sha = remote_head(&fixture.remote);
+        update(&job, &sha, false).expect("update");
+        assert_eq!(fixture.head(), sha);
     }
 }
+

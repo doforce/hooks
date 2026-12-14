@@ -61,9 +61,17 @@ program ask git once. Keep it that way: authenticating the hint would not make
 it authoritative, and making it authoritative would put a second decision in
 front of the only one that should exist.
 
-**Updating a working directory must not move the user's branches.** Bringing a
-directory to a commit without touching branch refs keeps the checked-out state
-disposable.
+**Updating a working directory checks out the branch and moves it forward.** The
+job owns `branch` in that directory, so the directory ends up on the branch, at
+the remote tip. A detached HEAD was tried first, on the argument that a fixed
+commit keeps the checked-out state disposable. It fails in the one case that
+matters: the operator commits there, and those commits exist on no branch, so
+the next update resets them out of reach and only the reflog still has them.
+
+**An update never strands a commit.** A local branch holding commits the remote
+lacks stops the update and says so. Moving the branch would orphan them, and
+merging them would need a definition of a conflicted deploy plus a merge commit
+the next poll cannot reproduce. Refusing is the one answer that loses nothing.
 
 **Cleanup must not reach the program's own files.** Cleaning a working directory
 deletes every untracked file, ignored ones included, while the program keeps

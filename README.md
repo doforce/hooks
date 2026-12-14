@@ -160,7 +160,7 @@ Per job:
 | `branch` | required | bare branch name, `refs/heads/` is added for you |
 | `dir` | required | working directory for the commands, must already exist |
 | `run` | required | string or list of shell commands |
-| `sync` | `"run"` | `"run"` leaves the directory alone, `"checkout"` fetches the branch into it |
+| `sync` | `"run"` | `"run"` leaves the directory alone, `"checkout"` checks out `branch` in it and fast-forwards it |
 | `clean` | `false` | with `sync: "checkout"`, run `git clean -qxdf` first. Deletes files |
 | `poll` | `60` | seconds between checks, minimum 5 |
 | `timeout` | `1800` | seconds a run may take before its process group is killed |
@@ -260,6 +260,10 @@ loopback, or behind a proxy, if others can reach it.
 - Two jobs may not share a directory.
 - `clean` may not be combined with a `state_dir` or `log_dir` inside that job's
   directory, and is refused at startup rather than at the first run.
+- With `sync: "checkout"`, the directory ends up on the configured `branch` at
+  the remote tip, not on a detached commit, so a commit made there belongs to a
+  branch. A local branch holding commits the remote lacks stops the update
+  instead of being reset, because resetting is how such a commit gets lost.
 - With `sync: "checkout"`, a non-empty directory that is not a git repository
   is refused rather than overwritten.
 

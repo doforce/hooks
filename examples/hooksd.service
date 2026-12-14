@@ -1,0 +1,22 @@
+[Unit]
+Description=hooksd git branch watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.json serve 127.0.0.1:8931
+Restart=on-failure
+RestartSec=5
+# The daemon writes only under state_dir, which the config names.
+ReadWritePaths=/etc/hooksd /var/lib/hooksd /srv
+ProtectSystem=strict
+ProtectHome=read-only
+NoNewPrivileges=true
+PrivateTmp=true
+# A shutdown takes the process group of every run in flight with it.
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

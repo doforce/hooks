@@ -23,6 +23,7 @@ directly, all arguments explicit:
 | `scripts/start-daemon.sh <base-dir> [addr]` | start `serve --foreground` in the background, wait until it is usable, print the pid |
 | `scripts/doctor.sh <base-dir> [pid]` | read-only "is this instance worth driving" check |
 | `scripts/stop-daemon.sh <pid>` | TERM the pid, wait, report |
+| `scripts/idle-cost.sh <pid> [seconds]` | CPU and wakeups of a running daemon, per thread |
 | `scripts/cleanup.sh <base-dir> [--keep-logs]` | stop what we started, delete scratch, keep evidence |
 
 Every base dir must be under a path containing `hooksd-verify`. The scaffold
@@ -142,6 +143,10 @@ Proof standards, specific to this program:
 - For a timeout or shutdown proof, look for strays with
   `ps -eo pid,pgid,args | grep <distinctive-marker>` after stopping, since a
   documented real failure is background children surviving their parent.
+- For an idle-cost proof, run `scripts/idle-cost.sh <pid> 20` against a daemon
+  with nothing to do and assert on the printed `cpu_share_of_one_core` and
+  `wakes_per_s`. Measure time to exit with a shell loop on `kill -0`, not with
+  `stop-daemon.sh`: its own 100 ms poll is coarser than the thing under test.
 
 ## Cleanup
 

@@ -498,6 +498,12 @@ jobs:
         assert!(cfg.log_dir.is_absolute(), "{:?}", cfg.log_dir);
         for job in &cfg.jobs {
             assert!(job.dir.is_absolute(), "{}: {:?}", job.id, job.dir);
+            assert_eq!(
+                job.sync,
+                Sync::Checkout { clean: false },
+                "{}: the shipped example must model a job that updates its directory",
+                job.id
+            );
         }
         assert_eq!(cfg.jobs[0].dir, PathBuf::from("/srv/site"));
     }

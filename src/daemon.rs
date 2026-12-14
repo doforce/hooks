@@ -199,6 +199,12 @@ impl Engine {
             }
         }
 
+        // Read the directory's HEAD before the run, because a command can move the
+        // checkout itself, and the point of recording it is to say what the run
+        // started from. Only a success claims work is done, and a job with
+        // sync: "run" can sit far behind the remote, so sha alone overstates what
+        // was deployed.
+        let head = crate::checkout::head(job);
         let report = match self.runner.run(job, &sha, &self.log_dir) {
             Ok(report) => report,
             Err(e) => {
@@ -222,6 +228,7 @@ impl Engine {
                     Event::new(Kind::Success)
                         .sha(&sha)
                         .previous(previous.as_deref())
+                        .head(head.as_deref())
                         .log(&log_path)
                         .timing(*duration),
                 );
@@ -297,6 +304,7 @@ impl Engine {
         };
         push_str("sha", event.sha);
         push_str("prev", event.previous);
+        push_str("head", event.head);
         push_str("log", event.log);
         push_str("detail", event.detail);
         if let Some(seconds) = event.seconds {
@@ -411,6 +419,9 @@ pub struct Event<'a> {
     pub sha: Option<&'a str>,
     /// The commit that was fully processed before this event.
     pub previous: Option<&'a str>,
+    /// The commit the job directory actually had checked out. Present on a
+    /// success and omitted when the directory had no HEAD.
+    pub head: Option<&'a str>,
     pub log: Option<&'a str>,
     pub detail: Option<&'a str>,
     // Seconds, rounded to two decimals. Seconds rather than milliseconds because
@@ -425,6 +436,7 @@ impl<'a> Event<'a> {
             kind,
             sha: None,
             previous: None,
+            head: None,
             log: None,
             detail: None,
             seconds: None,
@@ -434,6 +446,11 @@ impl<'a> Event<'a> {
 
     pub fn previous(mut self, previous: Option<&'a str>) -> Event<'a> {
         self.previous = previous;
+        self
+    }
+
+    pub fn head(mut self, head: Option<&'a str>) -> Event<'a> {
+        self.head = head;
         self
     }
 
@@ -681,6 +698,14 @@ mod tests {
         assert!(fixture.event_names().contains(&"success".to_string()));
         let state = Store::new(&fixture.base.join("state")).load("t");
         assert!(state.acked.is_some(), "the commit should be recorded as done");
+        // The directory is not a repository, so there is no HEAD to record. The
+        // field is left out rather than filled with a placeholder.
+        let success = fixture
+            .events()
+            .into_iter()
+            .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("success"))
+            .expect("a success event");
+        assert!(success.get("head").is_none(), "no HEAD means no head field");
     }
 
     #[test]
@@ -986,6 +1011,67 @@ mod tests {
         );
         assert_eq!(prev, first, "prev must be the commit that was replaced");
         assert_ne!(prev, sha, "prev must not be the new commit");
+    }
+
+    // The failure this guards: a job with sync: "run" that sits behind the
+    // remote is recorded as done at the remote tip, which overstates what was
+    // deployed. The success carries the directory's own HEAD as the evidence.
+    #[test]
+    fn a_success_event_records_the_directory_head_when_it_lags_the_remote() {
+        let mut fixture = Fixture::new("behind");
+        let engine = fixture.engine();
+        let deploy = fixture.base.join("deploy");
+        let deployed = match probe::branch(path(&fixture.remote), "refs/heads/main") {
+            Probe::Sha(sha) => sha,
+            other => panic!("expected a sha, got {:?}", other),
+        };
+        git(&fixture.base, &["clone", "-q", "-b", "main", path(&fixture.remote), path(&deploy)]);
+        fixture.commit("second");
+        fixture.push();
+
+        let mut job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        job.dir = deploy;
+        job.sync = Sync::Run;
+        let cycle = engine.cycle(&job);
+        assert!(matches!(cycle.action, Action::Ran(Outcome::Success { .. })), "{:?}", cycle.action);
+
+        let success = fixture
+            .events()
+            .into_iter()
+            .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("success"))
+            .expect("a success event");
+        let sha = success.get("sha").and_then(|v| v.as_str()).expect("sha").to_string();
+        let head = success.get("head").and_then(|v| v.as_str()).expect("head").to_string();
+        assert_eq!(head, deployed, "head is the commit the directory had checked out");
+        assert_ne!(head, sha, "sha is the remote tip the directory never reached");
+    }
+
+    #[test]
+    fn a_checkout_job_success_records_head_equal_to_sha() {
+        let fixture = Fixture::new("head-sha");
+        let engine = fixture.engine();
+        let deploy = fixture.base.join("deploy");
+        fs::create_dir_all(&deploy).expect("deploy dir");
+        let mut job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        job.dir = deploy;
+        job.sync = Sync::Checkout { clean: false };
+        let cycle = engine.cycle(&job);
+        assert!(matches!(cycle.action, Action::Ran(Outcome::Success { .. })), "{:?}", cycle.action);
+
+        let events = fixture.events();
+        let success = events
+            .iter()
+            .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("success"))
+            .expect("a success event");
+        let sha = success.get("sha").and_then(|v| v.as_str()).expect("sha");
+        let head = success.get("head").and_then(|v| v.as_str()).expect("head");
+        assert_eq!(head, sha, "the directory was checked out at the commit it deployed");
+
+        let checkout = events
+            .iter()
+            .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("checkout"))
+            .expect("a checkout event");
+        assert!(checkout.get("head").is_none(), "only a success claims what the directory held");
     }
 
     #[test]

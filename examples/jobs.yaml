@@ -29,5 +29,6 @@ jobs:
     url: https://github.com/me/docs.git
     branch: release
     dir: /srv/docs
+    sync: checkout
     mode: webhook
     run: "make publish"

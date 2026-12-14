@@ -31,6 +31,16 @@ success. It must be recorded as gone, keep the last processed commit, and never
 advance. Reading it as success silently stops watching the branch; reading it as
 failure spends the attempt budget on nothing.
 
+**A success records the commit the directory held, not just the remote tip.**
+The remote tip is what was compared; the directory's HEAD is what the commands
+ran against, and with `sync: "run"` the two can differ by many commits. A
+success that names only the tip reads as evidence that the deployment caught up,
+when the job was only ever asked to run commands in that directory. The value is
+read before the run, because a command may move the checkout itself, and it is
+omitted rather than guessed when the directory has no HEAD. Adding it to the
+console line would put commit ids in the column an operator reads for the
+directory, which the design deliberately keeps out.
+
 **An unreadable remote never consumes the attempt budget.** Network and auth
 failures are not the job's fault and must not weigh the same as a command that
 exits non-zero.
@@ -173,6 +183,7 @@ the real statement and the rule is its explanation.
 | Code changes bump the package version in the same change | check/version-bump.sh |
 | Code is rustfmt-formatted and clippy-clean before it lands | check.sh, .githooks/pre-commit |
 | The manual's statuses, event names and config keys exist in the code | check/doc-drift.sh |
+| The shipped example checks out every directory it deploys | src/config.rs, in the shipped-example test |
 | Tests, clippy and the rules above all pass | check.sh, and CI runs check.sh verbatim |
 
 Run everything with:

@@ -72,10 +72,7 @@ move it into the remote or delete it, then this job can follow it again",
         }
     }
 
-    let before = git(job, &["rev-parse", "-q", "--verify", "HEAD"])
-        .ok()
-        .map(|out| out.trim().to_string())
-        .filter(|head| !head.is_empty());
+    let before = head(job);
 
     // Check out the branch before moving it. On a branch that is already checked
     // out, "git branch -f" refuses to move it, so the fast-forward has to go
@@ -108,6 +105,16 @@ move it into the remote or delete it, then this job can follow it again",
         git(job, &["clean", "-qxdf"])?;
     }
     Ok(before.as_deref() != Some(target.as_str()))
+}
+
+// The commit checked out in the job's directory, or None when the directory is
+// not a repository or has no commits yet. None rather than a sentinel string, so
+// a directory with no HEAD is left out of the record instead of being named.
+pub fn head(job: &Job) -> Option<String> {
+    git(job, &["rev-parse", "-q", "--verify", "HEAD"])
+        .ok()
+        .map(|out| out.trim().to_string())
+        .filter(|head| !head.is_empty())
 }
 
 fn tracking(branch: &str) -> String {
@@ -277,6 +284,22 @@ mod tests {
             .output()
             .expect("rev-parse");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn the_directory_head_is_the_commit_it_has_checked_out() {
+        let fixture = Fixture::new("head");
+        let job = fixture.job(false);
+        let sha = remote_head(&fixture.remote);
+        update(&job, &sha, false).expect("update");
+        assert_eq!(head(&job).as_deref(), Some(sha.as_str()));
+    }
+
+    #[test]
+    fn a_directory_that_is_not_a_repository_has_no_head() {
+        let fixture = Fixture::new("nohead");
+        let job = fixture.job(false);
+        assert_eq!(head(&job), None, "{} is not a repository", fixture.dir.display());
     }
 
     #[test]

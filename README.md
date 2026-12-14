@@ -159,6 +159,7 @@ working directory.
         url: https://github.com/me/docs.git
         branch: release
         dir: /srv/docs
+        sync: checkout
         mode: webhook
         run: "make publish"
 
@@ -261,7 +262,7 @@ removed from older files, so one noisy job cannot force another's history out.
 An event record looks like this:
 
     {"ts":1797210307,"job":"site","event":"success","attempt":0,"max_attempts":3,
-     "dir":"/srv/site","sha":"5ef16654...","prev":"4c1a2b93...",
+     "dir":"/srv/site","sha":"5ef16654...","prev":"4c1a2b93...","head":"5ef16654...",
      "log":"/srv/hooksd/logs/site/2023-11-14/221320-5ef16654.log","duration_s":7.09}
 
 `ts` is unix seconds and `duration_s` is seconds here, because this file is read
@@ -270,6 +271,16 @@ two-decimal duration, because that one is read by a person. Both durations are
 rounded to two decimals at the point they are measured, so the two never disagree.
 
 `event` is one of `success`, `failure`, `timeout`, `gave_up`, `unchanged`, `checkout`, `checkout_failed`, `probe_error`, `branch_gone`, `run_failed`.
+
+`sha` is the remote tip the cycle compared against. `head` is present on a
+`success` and is the commit the job directory had checked out when the commands
+started. With `sync: "checkout"` the two are equal. With `sync: "run"` the
+directory is never moved, so `head` is whatever the operator left there and can
+lag `sha` by many commits. Recording both is what makes that difference visible.
+
+The field is left out when the directory is not a repository or has no commit
+yet, rather than filled with a placeholder. It is read before the run starts,
+because a command may move the checkout itself.
 
 ## Webhooks
 

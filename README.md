@@ -101,12 +101,11 @@ the shell that starts `hooksd`.
     cp examples/hooksd.service /etc/systemd/system/
     systemctl enable --now hooksd
 
-The unit in `examples/` is the same one the script generates. It passes
+The unit in `examples/` matches the one `run.sh` generates. It passes
 `--foreground`, which echoes one CSV line per event to stderr so events show
-up in `journalctl -u hooksd`. It also deliberately omits
-`ProtectSystem=strict`: that would make everything outside a fixed list
-read-only, and the unit cannot know which directories your config names, so
-checkouts and builds would fail as if your commands were wrong.
+up in `journalctl -u hooksd`. It also deliberately omits `ProtectSystem=strict`,
+because that would make everything outside a fixed list read-only and the unit
+cannot know which directories your config names.
 
 ## Watching the repository hooksd lives in
 
@@ -165,11 +164,11 @@ working directory.
 
 `run` takes a string or a list. Commands run in order through /bin/sh, with the
 job's directory as the working directory, and the first non-zero exit stops the
-rest of the run. A single command can also be written inline.
+rest of the run.
 
 | key | default | meaning |
 | --- | --- | --- |
-| `state_dir` | `.hooksd` | where job state and locks live |
+| `state_dir` | `.hooksd` | where job state, run records and the instance lock live |
 | `log_dir` | `<state_dir>/logs` | where run output and events live |
 | `keep_run_logs` | `30` | days of run output to keep, 0 disables pruning |
 | `keep_event_logs` | `90` | days of event log to keep, 0 disables pruning |
@@ -207,8 +206,8 @@ Unknown keys are an error, so a typo cannot silently do nothing.
 
 The YAML reader covers what a config needs: nested maps, lists, flow collections
 like `[a, b]`, quoted and plain scalars, comments, and `|` or `>` block
-scalars. Anchors, aliases, tags, and tabs for indentation are rejected rather than
-guessed at.
+scalars. Anchors, aliases, tags, and tabs for indentation are not YAML here:
+tabs are rejected, and the others are read as ordinary text rather than expanded.
 
 ## Run
 
@@ -222,7 +221,7 @@ A config with a webhook-mode job needs `serve`; plain `watch` refuses it because
 no listener would ever trigger that job. `--once` skips webhook jobs.
 
 `--foreground` also echoes events to stderr, one CSV line each. Without it they
-go only to the JSONL file, which is what you want under systemd.
+go only to the JSONL file.
 
 A console event answers "what ran, and where", so it names the job directory
 instead of the commits, and it is CSV rather than JSON because it is read by a
@@ -251,9 +250,9 @@ retention are deleted at startup and again each time the calendar date changes.
 | --- | --- |
 | `logs/<job>/<date>/<time>-<sha>.log` | the output of one run |
 | `logs/events/<date>.jsonl` | one JSON record per event, all jobs |
-| `state/state/<job>.json` | last processed commit and the attempt count |
-| `state/running/<job>.json` | present only while a run is in flight |
-| `state/hooksd.lock` | keeps two daemons off the same state directory |
+| `<state_dir>/state/<job>.json` | last processed commit and the attempt count |
+| `<state_dir>/running/<job>.json` | present only while a run is in flight |
+| `<state_dir>/hooksd.lock` | keeps two daemons off the same state directory |
 
 Retention keeps today plus the N-1 days before it. `keep_event_logs` applies to
 the shared day file. A job with a shorter `keep_event_logs` has only its own lines
@@ -334,11 +333,11 @@ To trigger by hand:
       -H "X-Webhook-Secret: $HOOKS_SECRET" \
       -d '{}'
 
-The body is ignored after authentication. The body is read only to verify a
-GitHub HMAC signature. The commit comparison stays the only thing that decides
-whether commands run, so even an authenticated request can do no more than make
-the daemon ask git once. A webhook that arrives while the branch is still at the
-recorded commit logs `unchanged` and runs nothing.
+The body is read only to verify a GitHub HMAC signature, and ignored otherwise.
+The commit comparison stays the only thing that decides whether commands run, so
+even an authenticated request can do no more than make the daemon ask git once.
+A webhook that arrives while the branch is still at the recorded commit logs
+`unchanged` and runs nothing.
 
 ## Behaviour worth knowing
 
@@ -353,20 +352,13 @@ recorded commit logs `unchanged` and runs nothing.
   before doing anything else.
 - A poll job that has given up still polls, so a new commit starts it again. A
   webhook job that has given up runs again when the next webhook names a new tip.
-- An idle daemon sleeps. Nothing re-checks a timer to look at a shutdown flag:
-  a job waits on a condition variable until its interval is over, and the
-  webhook listener waits in `poll()` on its socket and the stop pipe. Measured
-  on this machine with one job configured: 60 wakeups a second and 0.45% of a
-  core before, no measurable CPU after. `SIGTERM` still lands in about 10 ms.
+- An idle daemon sleeps on its sockets and condition variables rather than on a
+  timer, so it costs no measurable CPU and `SIGTERM` lands in milliseconds.
 - With `sync: "checkout"`, a directory already at the remote tip with no failed
   attempts behind it logs `unchanged` and skips the commands. This keeps a
   self-restarting deploy from running again after it stopped the daemon before
   the success could be recorded.
-- A job uses exactly one mode. Poll jobs have polling threads and no webhook entry;
-  webhook jobs wait for webhooks and are never probed on a timer.
 - Two jobs may not share a directory.
-- `clean` may not be combined with a `state_dir` or `log_dir` inside that job's
-  directory, and is refused at startup rather than at the first run.
 - With `sync: "checkout"`, the directory ends up on the configured `branch` at
   the remote tip, not on a detached commit, so a commit made there belongs to a
   branch. A local branch holding commits the remote lacks stops the update

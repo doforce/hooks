@@ -2,8 +2,8 @@
 
 Notes for anyone changing this repository, agent or human. The user-facing
 manual is README.md. This file records behaviour the program must keep and
-constraints that are easy to break by accident. It names no files: the layout is
-a free choice, the behaviour is not.
+constraints that are easy to break by accident. It does not prescribe the code
+layout: that is a free choice, the behaviour is not.
 
 ## What it must do
 
@@ -43,9 +43,8 @@ successful exit has to take background children with it. A child that outlives
 its run leaves two of them running the same deployment next time.
 
 **Waiting has to be interruptible.** A shutdown must be noticed while a job is
-sleeping through a long poll, not after it finishes. A wait that blocks until an
-event is the only reason shutdown can take milliseconds when a poll interval is
-minutes.
+sleeping through a long poll, not after it finishes. Blocking on an event is what
+keeps shutdown to milliseconds when a poll interval is minutes.
 
 **A wait blocks on an event; it does not re-check a flag on a timer.** Every
 thread that has nothing to do must be asleep in a condition variable, or in
@@ -139,9 +138,10 @@ then be subtly and silently wrong.
 structurally, rather than relying on a lock that can be got wrong.
 
 **Configuration is human-edited; everything the program writes is machine-read.**
-Configuration is YAML. State, events and run records are one JSON object per
-line, so they can be appended to and grepped. Both are described by one shared
-value model, so there is one set of vocabulary rather than two.
+Configuration is YAML. State, events and run records are JSON, with events one
+object per line so they can be appended to and grepped. Both formats are
+described by one shared value model, so there is one set of vocabulary rather
+than two.
 
 **The shipped example configuration must stay loadable.** It documents the
 format and is checked by the suite.

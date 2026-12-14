@@ -1,0 +1,12 @@
+[package]
+name = "hooksd"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency remote git branch watcher that runs commands when a branch moves"
+license = "MIT"
+
+[[bin]]
+name = "hooksd"
+path = "src/main.rs"
+
+[dependencies]

@@ -139,6 +139,15 @@ impl Engine {
         };
 
         if state.acked.as_deref() == Some(sha.as_str()) {
+            if job.mode == crate::config::Mode::Webhook {
+                self.record(
+                    job,
+                    &state,
+                    Event::new("unchanged")
+                        .sha(&sha)
+                        .detail("remote branch is still at the recorded commit"),
+                );
+            }
             return Cycle::new(Action::Unchanged, Some(sha), poll);
         }
 
@@ -157,11 +166,28 @@ impl Engine {
         // Fast-forward the working directory before running, when asked to.
         if let Sync::Checkout { clean } = job.sync {
             match crate::checkout::update(job, &sha, clean) {
-                Ok(()) => self.record(
-                    job,
-                    &state,
-                    Event::new("checkout").sha(&sha).previous(previous.as_deref()),
-                ),
+                Ok(moved) => {
+                    self.record(
+                        job,
+                        &state,
+                        Event::new("checkout").sha(&sha).previous(previous.as_deref()),
+                    );
+                    // A directory already at the target commit with no failed
+                    // attempts behind it has nothing new to deploy. This is how
+                    // an interrupted self-restart looks after the daemon comes
+                    // back: the checkout landed, but the success was never recorded.
+                    if !moved && state.attempts == 0 {
+                        self.record(
+                            job,
+                            &state,
+                            Event::new("unchanged")
+                                .sha(&sha)
+                                .previous(previous.as_deref())
+                                .detail("working directory is already at this commit; commands were not run"),
+                        );
+                        return Cycle::new(Action::Skipped, Some(sha), poll);
+                    }
+                }
                 Err(message) => {
                     state.attempts += 1;
                     let given_up = state.attempts >= job.max_attempts;
@@ -603,6 +629,84 @@ mod tests {
         let cycle = engine.cycle(&job);
         assert_eq!(cycle.action, Action::Unchanged);
         assert_eq!(fixture.run_count(), 1, "commands must not run twice");
+    }
+
+    #[test]
+    fn a_webhook_for_an_unchanged_branch_logs_and_runs_nothing() {
+        let fixture = Fixture::new("webhook-unchanged");
+        let engine = fixture.engine();
+        let mut job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        job.mode = crate::config::Mode::Webhook;
+        assert!(matches!(
+            engine.cycle(&job).action,
+            Action::Ran(Outcome::Success { .. })
+        ));
+        let cycle = engine.cycle(&job);
+        assert_eq!(cycle.action, Action::Unchanged);
+        assert_eq!(fixture.run_count(), 1, "commands must not run twice");
+        let unchanged = fixture.event_names().iter().filter(|e| *e == "unchanged").count();
+        assert_eq!(unchanged, 1, "the skipped webhook is logged: {:?}", fixture.event_names());
+    }
+
+    #[test]
+    fn a_directory_already_at_the_tip_skips_the_commands_and_logs() {
+        let fixture = Fixture::new("already-tip");
+        let engine = fixture.engine();
+        let deploy = fixture.base.join("deploy");
+        fs::create_dir_all(&deploy).expect("deploy dir");
+        let mut job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        job.dir = deploy;
+        job.sync = Sync::Checkout { clean: false };
+        let sha = match probe::branch(&job.url, &job.refname()) {
+            Probe::Sha(sha) => sha,
+            other => panic!("expected a sha, got {:?}", other),
+        };
+        assert!(
+            crate::checkout::update(&job, &sha, false).expect("checkout"),
+            "the directory moves to the tip first"
+        );
+
+        let cycle = engine.cycle(&job);
+        assert_eq!(cycle.action, Action::Skipped);
+        assert_eq!(
+            fixture.run_count(),
+            0,
+            "a directory already at the tip must not run commands"
+        );
+        assert!(fixture.event_names().contains(&"unchanged".to_string()));
+        let state = Store::new(&fixture.base.join("state")).load("t");
+        assert_eq!(state.acked, None, "skipping must not record work as done");
+    }
+
+    #[test]
+    fn a_failed_run_is_retried_even_though_the_directory_already_moved() {
+        let fixture = Fixture::new("checkout-retry");
+        let engine = fixture.engine();
+        let deploy = fixture.base.join("deploy");
+        fs::create_dir_all(&deploy).expect("deploy dir");
+        let mut job = fixture.job(
+            &[&format!("echo run >> {}; exit 9", path(&fixture.marker))],
+            3,
+        );
+        job.dir = deploy;
+        job.sync = Sync::Checkout { clean: false };
+        let first = engine.cycle(&job);
+        assert!(
+            matches!(first.action, Action::Ran(Outcome::Failed { code: Some(9), .. })),
+            "{:?}",
+            first.action
+        );
+        let second = engine.cycle(&job);
+        assert!(
+            matches!(second.action, Action::Ran(Outcome::Failed { code: Some(9), .. })),
+            "{:?}",
+            second.action
+        );
+        assert_eq!(fixture.run_count(), 2);
+        assert_eq!(
+            Store::new(&fixture.base.join("state")).load("t").attempts,
+            2
+        );
     }
 
     #[test]

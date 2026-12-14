@@ -269,7 +269,7 @@ by a program. The console line carries the same facts as a local timestamp and a
 two-decimal duration, because that one is read by a person. Both durations are
 rounded to two decimals at the point they are measured, so the two never disagree.
 
-`event` is one of `success`, `failure`, `timeout`, `gave_up`, `checkout`, `checkout_failed`, `probe_error`, `branch_gone`, `run_failed`.
+`event` is one of `success`, `failure`, `timeout`, `gave_up`, `unchanged`, `checkout`, `checkout_failed`, `probe_error`, `branch_gone`, `run_failed`.
 
 ## Webhooks
 
@@ -307,7 +307,8 @@ To trigger by hand:
 The JSON body is ignored after authentication. The body is read only to verify a
 GitHub HMAC signature. The commit comparison stays the only thing that decides
 whether commands run, so even an authenticated request can do no more than make
-the daemon ask git once.
+the daemon ask git once. A webhook that arrives while the branch is still at the
+recorded commit logs `unchanged` and runs nothing.
 
 ## Behaviour worth knowing
 
@@ -322,6 +323,10 @@ the daemon ask git once.
   before doing anything else.
 - A poll job that has given up still polls, so a new commit starts it again. A
   webhook job that has given up runs again when the next webhook names a new tip.
+- With `sync: "checkout"`, a directory already at the remote tip with no failed
+  attempts behind it logs `unchanged` and skips the commands. This keeps a
+  self-restarting deploy from running again after it stopped the daemon before
+  the success could be recorded.
 - A job uses exactly one mode. Poll jobs have polling threads and no webhook entry;
   webhook jobs wait for webhooks and are never probed on a timer.
 - Two jobs may not share a directory.

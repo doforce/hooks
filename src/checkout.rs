@@ -12,7 +12,10 @@
 use crate::config::Job;
 use std::process::{Command, Stdio};
 
-pub fn update(job: &Job, sha: &str, clean: bool) -> Result<(), String> {
+// Returns whether HEAD moved. A directory already at the target has nothing
+// new to deploy, which lets the caller skip a run that would repeat work after
+// an interrupted self-restart.
+pub fn update(job: &Job, sha: &str, clean: bool) -> Result<bool, String> {
     if !job.dir.exists() {
         return Err(format!("directory {} does not exist", job.dir.display()));
     }
@@ -69,6 +72,11 @@ move it into the remote or delete it, then this job can follow it again",
         }
     }
 
+    let before = git(job, &["rev-parse", "-q", "--verify", "HEAD"])
+        .ok()
+        .map(|out| out.trim().to_string())
+        .filter(|head| !head.is_empty());
+
     // Check out the branch before moving it. On a branch that is already checked
     // out, "git branch -f" refuses to move it, so the fast-forward has to go
     // through the work tree itself. That also keeps the checked-out files exactly
@@ -99,7 +107,7 @@ move it into the remote or delete it, then this job can follow it again",
         // This deletes data, which is why it is off unless the config asks.
         git(job, &["clean", "-qxdf"])?;
     }
-    Ok(())
+    Ok(before.as_deref() != Some(target.as_str()))
 }
 
 fn tracking(branch: &str) -> String {
@@ -319,8 +327,11 @@ mod tests {
         let fixture = Fixture::new("same");
         let job = fixture.job(false);
         let sha = remote_head(&fixture.remote);
-        update(&job, &sha, false).expect("first");
-        update(&job, &sha, false).expect("second");
+        assert!(update(&job, &sha, false).expect("first"), "first update moves HEAD");
+        assert!(
+            !update(&job, &sha, false).expect("second"),
+            "second update leaves HEAD where it was"
+        );
         assert_eq!(fixture.head(), sha);
         assert_eq!(fixture.current_branch().as_deref(), Some("main"));
     }

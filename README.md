@@ -67,8 +67,30 @@ up in `journalctl -u hooksd`. It also deliberately omits
 read-only, and the unit cannot know which directories your config names, so
 checkouts and builds would fail as if your commands were wrong.
 
-## Configure
+## Watching the repository hooksd lives in
 
+Nothing stops a job from pointing at the checkout it is running from, and it
+works: `run` with `dir` set to that checkout is a perfectly ordinary job, and
+the commands can rebuild the very binary the daemon is running from. A deploy
+like that only takes effect on the next restart, because a running process keeps
+executing the inode it opened.
+
+The one combination to avoid is `sync: "checkout"` with `clean: true` on a
+directory that contains the state or log directory. `clean` runs
+`git clean -qxdf`, which deletes every file git does not track, and the runner
+puts its script in `state_dir/running/` before executing it. The script is
+deleted, the run fails with ENOENT, the event log keeps writing to an unlinked
+file, and the next cycle tries the same thing again.
+
+That is now refused at startup rather than discovered later:
+
+    self: clean deletes every untracked file under /srv/site, and state_dir is
+    inside it; move state_dir outside that directory or drop clean
+
+Symlinks are resolved before comparing, so a link cannot hide the overlap.
+Placing `state_dir` as a sibling of the job directory is enough to avoid it.
+
+## Configure
 Config is YAML. Paths are relative to the config file, not to the daemon's
 working directory.
 
@@ -188,6 +210,8 @@ loopback, or behind a proxy, if others can reach it.
   before doing anything else.
 - A job that has given up still polls, so a new commit starts it again.
 - Two jobs may not share a directory.
+- `clean` may not be combined with a `state_dir` or `log_dir` inside that job's
+  directory, and is refused at startup rather than at the first run.
 - With `sync: "checkout"`, a non-empty directory that is not a git repository
   is refused rather than overwritten.
 

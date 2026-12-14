@@ -32,6 +32,8 @@ pub enum Action {
     Gone,
     // The remote could not be read.
     ProbeError(String),
+    // The tip moved and the branch was readable, but the run could not start.
+    RunFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +185,8 @@ impl Engine {
             Err(e) => {
                 let message = format!("cannot start the run: {}", e);
                 self.record(job, &state, Event::new("run_failed").sha(&sha).detail(&message));
-                return Cycle::new(Action::ProbeError(message), Some(sha), retry);
+                // Not a ProbeError: the probe succeeded and the branch was fine.
+                return Cycle::new(Action::RunFailed(message), Some(sha), retry);
             }
         };
 
@@ -642,6 +645,27 @@ mod tests {
         let state = Store::new(&fixture.base.join("state")).load("t");
         assert_eq!(state.attempts, 0, "a network failure is not the job's fault");
         assert_eq!(state.acked, None);
+    }
+
+    // A run that cannot even start used to be reported as a probe error, which
+    // says the remote was unreadable. It was readable: the tip moved, and then
+    // the runner failed. The two need different names because they send a
+    // reader looking in different places.
+    #[test]
+    fn a_run_that_cannot_start_is_not_reported_as_a_probe_error() {
+        let fixture = Fixture::new("runstart");
+        let engine = fixture.engine();
+        let job = fixture.job(&["true"], 3);
+        // Removing state_dir from under the engine makes writing the run script
+        // fail, which is how a run fails to start in practice.
+        std::fs::remove_dir_all(fixture.base.join("state")).expect("state dir");
+        std::fs::write(fixture.base.join("state"), "not a directory").expect("plant a file");
+        let cycle = engine.cycle(&job);
+        match &cycle.action {
+            Action::RunFailed(message) => assert!(message.contains("cannot start"), "{}", message),
+            other => panic!("expected a run failure, got {:?}", other),
+        }
+        assert_ne!(cycle.sha, None, "the remote was read, so the sha is known");
     }
 
     #[test]

@@ -236,15 +236,19 @@ fn lock_instance(state_dir: &Path) -> Result<(), String> {
 
 fn check_layout(config: &config::Config) -> Result<(), String> {
     for job in &config.jobs {
+        // Absolute first: "rel must be absolute" is the real complaint, while
+        // "rel does not exist" sends the reader looking in the wrong place. The
+        // config loader normalises paths already, so this is a guard for configs
+        // built in code rather than a case a user can reach through the file.
+        if !job.dir.is_absolute() {
+            return Err(format!("{}: directory {} must be absolute", job.id, job.dir.display()));
+        }
         if !job.dir.is_dir() {
             return Err(format!(
                 "{}: directory {} does not exist or is not a directory",
                 job.id,
                 job.dir.display()
             ));
-        }
-        if !job.dir.is_absolute() {
-            return Err(format!("{}: directory {} must be absolute", job.id, job.dir.display()));
         }
         if let config::Sync::Checkout { .. } = job.sync {
             if !job.dir.join(".git").exists() {
@@ -264,7 +268,72 @@ fn check_layout(config: &config::Config) -> Result<(), String> {
         }
     }
     check_no_overlap(config)?;
+    check_clean_scope(config)?;
     Ok(())
+}
+
+// A sync: "checkout" with clean runs "git clean -qxdf" in the job directory,
+// which deletes every file git does not track, ignored ones included. If the
+// state or log directory sits inside that job's directory it is deleted before
+// the run starts: the runner writes its script into state_dir and then cannot
+// find it, and the event log keeps writing to a file that is no longer linked.
+// Refusing is clearer than a daemon that runs once and then wedges.
+fn check_clean_scope(config: &config::Config) -> Result<(), String> {
+    for job in &config.jobs {
+        let clean = matches!(job.sync, config::Sync::Checkout { clean: true });
+        if !clean {
+            continue;
+        }
+        for (name, dir) in [("state_dir", &config.state_dir), ("log_dir", &config.log_dir)] {
+            if inside(dir, &job.dir) {
+                return Err(format!(
+                    "{}: clean deletes every untracked file under {}, and {} is inside it; \
+                     move {} outside that directory or drop clean",
+                    job.id,
+                    job.dir.display(),
+                    name,
+                    name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// True when inner is outer or sits below it. Compared as written first, then
+// after resolving symlinks so a link cannot hide the overlap.
+fn inside(inner: &Path, outer: &Path) -> bool {
+    if inner.starts_with(outer) {
+        return true;
+    }
+    match (resolve(inner), resolve(outer)) {
+        (Some(a), Some(b)) => a.starts_with(&b),
+        _ => false,
+    }
+}
+
+// canonicalize, but for paths that do not exist yet: resolve the longest
+// existing ancestor and append the rest. state_dir is often created later, so a
+// plain canonicalize would refuse to answer.
+fn resolve(path: &Path) -> Option<std::path::PathBuf> {
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(current) {
+            let mut out = resolved;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        match (current.file_name(), current.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                current = parent;
+            }
+            _ => return None,
+        }
+    }
 }
 
 // Two jobs sharing a directory would see each other's writes and interleave.
@@ -307,4 +376,145 @@ fn report(config: &config::Config) {
     println!("config ok: {} job(s)", config.jobs.len());
     println!("state: {}", config.state_dir.display());
     println!("logs:  {}", config.log_dir.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Job, Sync};
+    use std::path::PathBuf;
+
+    fn job_at(id: &str, dir: &Path) -> Job {
+        Job {
+            id: id.to_string(),
+            url: "git@example.com:me/thing.git".to_string(),
+            branch: "main".to_string(),
+            dir: dir.to_path_buf(),
+            sync: Sync::Run,
+            commands: vec!["true".to_string()],
+            poll: std::time::Duration::from_secs(60),
+            timeout: std::time::Duration::from_secs(1800),
+            retry: std::time::Duration::from_secs(30),
+            max_attempts: 5,
+            keep_run_logs: None,
+            keep_event_logs: None,
+        }
+    }
+
+    fn config_with(state_dir: PathBuf, job_dir: PathBuf, clean: bool) -> config::Config {
+        let mut job = job_at("self", &job_dir);
+        job.sync = Sync::Checkout { clean };
+        config::Config {
+            log_dir: state_dir.join("logs"),
+            state_dir,
+            keep_run_logs: 30,
+            keep_event_logs: 90,
+            jobs: vec![job],
+        }
+    }
+
+    // The checkouts in these tests are real git repositories, because
+    // check_layout refuses a non-empty directory that is not one.
+    fn git_checkout(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("dir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git init");
+    }
+
+    #[test]
+    fn clean_refuses_a_state_dir_inside_the_job_directory() {
+        let base = crate::testutil::scratch("layout-clean-inside");
+        let dir = base.join("site");
+        git_checkout(&dir);
+        let config = config_with(dir.join(".hooksd"), dir.clone(), true);
+        let message = check_layout(&config).expect_err("must refuse");
+        assert!(message.contains("state_dir is inside it"), "{}", message);
+    }
+
+    #[test]
+    fn clean_refuses_a_log_dir_inside_the_job_directory() {
+        let base = crate::testutil::scratch("layout-clean-log");
+        let dir = base.join("site");
+        git_checkout(&dir);
+        let mut config = config_with(base.join("state"), dir.clone(), true);
+        config.log_dir = dir.join("logs");
+        let message = check_layout(&config).expect_err("must refuse");
+        assert!(message.contains("log_dir is inside it"), "{}", message);
+    }
+
+    #[test]
+    fn clean_allows_state_next_to_the_job_directory() {
+        let base = crate::testutil::scratch("layout-clean-outside");
+        let dir = base.join("site");
+        git_checkout(&dir);
+        let config = config_with(base.join("state"), dir, true);
+        check_layout(&config).expect("sibling state dir is fine");
+    }
+
+    #[test]
+    fn a_symlink_cannot_hide_a_state_dir_inside_the_job_directory() {
+        let base = crate::testutil::scratch("layout-clean-link");
+        let dir = base.join("site");
+        git_checkout(&dir);
+        let link = base.join("link-to-site");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, &link).expect("symlink");
+        #[cfg(not(unix))]
+        {
+            // Without symlinks there is nothing to hide behind.
+            return;
+        }
+        // The literal paths do not overlap; only the resolved ones do.
+        let config = config_with(link.join("state"), dir, true);
+        let message = check_layout(&config).expect_err("must see through the link");
+        assert!(message.contains("is inside it"), "{}", message);
+    }
+
+    // Without clean, nothing is deleted, so a state dir inside the job
+    // directory is unusual but harmless.
+    #[test]
+    fn checkout_without_clean_permits_an_inside_state_dir() {
+        let base = crate::testutil::scratch("layout-noclean-inside");
+        let dir = base.join("site");
+        git_checkout(&dir);
+        let config = config_with(dir.join(".hooksd"), dir, false);
+        check_layout(&config).expect("no clean, no deletion");
+    }
+
+    #[test]
+    fn two_jobs_may_not_share_a_directory() {
+        let base = crate::testutil::scratch("layout-overlap");
+        let dir = base.join("site");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mut config = config::Config {
+            state_dir: base.join("state"),
+            log_dir: base.join("logs"),
+            keep_run_logs: 30,
+            keep_event_logs: 90,
+            jobs: vec![job_at("a", &dir), job_at("b", &dir)],
+        };
+        let message = check_layout(&config).expect_err("must refuse");
+        assert!(message.contains("give each job its own directory"), "{}", message);
+        config.jobs.pop();
+        check_layout(&config).expect("one job is fine");
+    }
+
+    #[test]
+    fn a_relative_directory_is_refused() {
+        let base = crate::testutil::scratch("layout-relative");
+        std::fs::create_dir_all(base.join("rel")).expect("dir");
+        let config = config::Config {
+            state_dir: base.join("state"),
+            log_dir: base.join("logs"),
+            keep_run_logs: 30,
+            keep_event_logs: 90,
+            jobs: vec![job_at("a", Path::new("rel"))],
+        };
+        let message = check_layout(&config).expect_err("must refuse");
+        assert!(message.contains("must be absolute"), "{}", message);
+    }
 }

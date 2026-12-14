@@ -155,6 +155,11 @@ format and is checked by the suite.
 - Bump the version in the same change as any code change. The startup log
   prints the version, so code that moves without a bump leaves the journal
   naming a build that is not the one running.
+- Keep an enumeration in the code, not in prose. A status, an event name and a
+  config key are each one value in one place (a variant, a match arm, a key
+  list) that the manual and the checks read, because the same list written
+  twice is the list that disagreed about an HTTP status that no longer exists
+  for a release.  <!-- allow-doc-drift: no code is named here on purpose -->
 
 Every rule below is paired with the thing that fails when it is broken. A rule
 with nothing enforcing it is a rule that will decay, so the checker column is
@@ -167,6 +172,7 @@ the real statement and the rule is its explanation.
 | A script finds the repository root from git, not by counting /.. | check/script-root.sh |
 | Code changes bump the package version in the same change | check/version-bump.sh |
 | Code is rustfmt-formatted and clippy-clean before it lands | check.sh, .githooks/pre-commit |
+| The manual's statuses, event names and config keys exist in the code | check/doc-drift.sh |
 | Tests, clippy and the rules above all pass | check.sh, and CI runs check.sh verbatim |
 
 Run everything with:
@@ -181,7 +187,10 @@ check/script-root.sh bans one shape of path arithmetic, so a script that is
 wrong for a different reason still passes; the verification drive is what
 catches that. check/version-bump.sh proves the version string moved, not that
 it moved by enough for the change; choosing patch, minor, or major stays a
-judgement about the change itself.
+judgement about the change itself. check/doc-drift.sh compares enumerations, so
+a sentence that describes behaviour without listing a value still rots; the
+usage text and the prose remain judgement, which is why the enumerations are
+kept in one place in the code rather than in two places in prose.
 
 ## When a rule cannot be checked
 

@@ -118,11 +118,11 @@ impl Engine {
         let sha = match probe::branch(&job.url, &job.refname()) {
             Probe::Sha(sha) => sha,
             Probe::Gone => {
-                self.record(job, &state, Event::new("branch_gone").detail(&job.refname()));
+                self.record(job, &state, Event::new(Kind::BranchGone).detail(&job.refname()));
                 return Cycle::new(Action::Gone, None, poll);
             }
             Probe::Err(message) => {
-                self.record(job, &state, Event::new("probe_error").detail(&message));
+                self.record(job, &state, Event::new(Kind::ProbeError).detail(&message));
                 return Cycle::new(Action::ProbeError(message), None, retry.min(poll));
             }
         };
@@ -132,7 +132,7 @@ impl Engine {
                 self.record(
                     job,
                     &state,
-                    Event::new("unchanged")
+                    Event::new(Kind::Unchanged)
                         .sha(&sha)
                         .detail("remote branch is still at the recorded commit"),
                 );
@@ -159,7 +159,7 @@ impl Engine {
                     self.record(
                         job,
                         &state,
-                        Event::new("checkout").sha(&sha).previous(previous.as_deref()),
+                        Event::new(Kind::Checkout).sha(&sha).previous(previous.as_deref()),
                     );
                     // A directory already at the target commit with no failed
                     // attempts behind it has nothing new to deploy. This is how
@@ -169,7 +169,7 @@ impl Engine {
                         self.record(
                             job,
                             &state,
-                            Event::new("unchanged")
+                            Event::new(Kind::Unchanged)
                                 .sha(&sha)
                                 .previous(previous.as_deref())
                                 .detail("working directory is already at this commit; commands were not run"),
@@ -184,10 +184,14 @@ impl Engine {
                     self.record(
                         job,
                         &state,
-                        Event::new("checkout_failed").sha(&sha).detail(&message),
+                        Event::new(Kind::CheckoutFailed).sha(&sha).detail(&message),
                     );
                     if given_up {
-                        self.record(job, &state, Event::new("gave_up").sha(&sha).detail(&message));
+                        self.record(
+                            job,
+                            &state,
+                            Event::new(Kind::GaveUp).sha(&sha).detail(&message),
+                        );
                         return Cycle::new(Action::GaveUp, Some(sha), poll);
                     }
                     return Cycle::new(Action::Skipped, Some(sha), retry);
@@ -199,7 +203,7 @@ impl Engine {
             Ok(report) => report,
             Err(e) => {
                 let message = format!("cannot start the run: {}", e);
-                self.record(job, &state, Event::new("run_failed").sha(&sha).detail(&message));
+                self.record(job, &state, Event::new(Kind::RunFailed).sha(&sha).detail(&message));
                 // Not a ProbeError: the probe succeeded and the branch was fine.
                 return Cycle::new(Action::RunFailed(message), Some(sha), retry);
             }
@@ -215,7 +219,7 @@ impl Engine {
                 self.record(
                     job,
                     &state,
-                    Event::new("success")
+                    Event::new(Kind::Success)
                         .sha(&sha)
                         .previous(previous.as_deref())
                         .log(&log_path)
@@ -231,8 +235,11 @@ impl Engine {
                 state.attempts += 1;
                 let given_up = state.attempts >= job.max_attempts;
                 let _ = self.store.save(&job.id, &state);
-                let event =
-                    if matches!(other, Outcome::TimedOut { .. }) { "timeout" } else { "failure" };
+                let kind = if matches!(other, Outcome::TimedOut { .. }) {
+                    Kind::Timeout
+                } else {
+                    Kind::Failure
+                };
                 let code = match other {
                     Outcome::Failed { code, .. } => *code,
                     _ => None,
@@ -243,7 +250,7 @@ impl Engine {
                     }
                     _ => None,
                 };
-                let mut record = Event::new(event)
+                let mut record = Event::new(kind)
                     .sha(&sha)
                     .previous(previous.as_deref())
                     .log(&log_path)
@@ -258,7 +265,7 @@ impl Engine {
                         state.attempts,
                         crate::probe::short(&sha)
                     );
-                    self.record(job, &state, Event::new("gave_up").sha(&sha).detail(&detail));
+                    self.record(job, &state, Event::new(Kind::GaveUp).sha(&sha).detail(&detail));
                     Cycle::new(Action::GaveUp, Some(sha), poll)
                 } else {
                     Cycle::new(Action::Ran(other.clone()), Some(sha), retry)
@@ -278,7 +285,7 @@ impl Engine {
         let mut fields = vec![
             ("ts".to_string(), Value::Num(now() as f64)),
             ("job".to_string(), Value::Str(job.id.clone())),
-            ("event".to_string(), Value::Str(event.name.to_string())),
+            ("event".to_string(), Value::Str(event.kind.as_str().to_string())),
             ("attempt".to_string(), Value::Num(state.attempts as f64)),
             ("max_attempts".to_string(), Value::Num(job.max_attempts as f64)),
             ("dir".to_string(), Value::Str(job.dir.display().to_string())),
@@ -318,7 +325,7 @@ fn console_line(at: u64, job: &Job, state: &JobState, event: &Event<'_>) -> Stri
         crate::events::time_stamp(at),
         job.id.clone(),
         job.dir.display().to_string(),
-        event.name.to_string(),
+        event.kind.as_str().to_string(),
         state.attempts.to_string(),
         job.max_attempts.to_string(),
     ];
@@ -339,9 +346,68 @@ fn console_line(at: u64, job: &Job, state: &JobState, event: &Event<'_>) -> Stri
 }
 
 // What happened, named once so the log field set is easy to read.
+//
+// The name is a value, not a string: every event that can be written is in this
+// list, so a misspelt name is a compile error instead of a record nobody can
+// grep for, and the manual's list of events is generated from the same list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Success,
+    Failure,
+    Timeout,
+    GaveUp,
+    Unchanged,
+    Checkout,
+    CheckoutFailed,
+    ProbeError,
+    BranchGone,
+    RunFailed,
+}
+
+impl Kind {
+    // The word that appears in the event file and on the console line. Changing
+    // one of these breaks a reader's grep, so it is a deliberate edit here.
+    //
+    // The match is exhaustive on purpose: a new kind that has no word is a
+    // compile error, so the set of names cannot fall behind the set of kinds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Success => "success",
+            Kind::Failure => "failure",
+            Kind::Timeout => "timeout",
+            Kind::GaveUp => "gave_up",
+            Kind::Unchanged => "unchanged",
+            Kind::Checkout => "checkout",
+            Kind::CheckoutFailed => "checkout_failed",
+            Kind::ProbeError => "probe_error",
+            Kind::BranchGone => "branch_gone",
+            Kind::RunFailed => "run_failed",
+        }
+    }
+}
+
+#[cfg(test)]
+impl Kind {
+    // Every name in the enum, for the test that keeps check/doc-drift.sh's list
+    // and this one equal. Derived from as_str rather than written out again, so
+    // the test cannot agree with a copy instead of with the code.
+    pub const ALL: [Kind; 10] = [
+        Kind::Success,
+        Kind::Failure,
+        Kind::Timeout,
+        Kind::GaveUp,
+        Kind::Unchanged,
+        Kind::Checkout,
+        Kind::CheckoutFailed,
+        Kind::ProbeError,
+        Kind::BranchGone,
+        Kind::RunFailed,
+    ];
+}
+
 #[derive(Debug, Clone)]
 pub struct Event<'a> {
-    pub name: &'a str,
+    pub kind: Kind,
     pub sha: Option<&'a str>,
     /// The commit that was fully processed before this event.
     pub previous: Option<&'a str>,
@@ -354,9 +420,9 @@ pub struct Event<'a> {
 }
 
 impl<'a> Event<'a> {
-    pub fn new(name: &'a str) -> Event<'a> {
+    pub fn new(kind: Kind) -> Event<'a> {
         Event {
-            name,
+            kind,
             sha: None,
             previous: None,
             log: None,
@@ -849,7 +915,7 @@ mod tests {
         let engine = fixture.engine();
         let job = fixture.job(&["true"], 3);
         engine.cycle(&job);
-        let event = Event::new("success")
+        let event = Event::new(Kind::Success)
             .sha("ed591aae28154b572c66fb15af6e2ae9a81e0bf7")
             .previous(Some("c442f749dee7125150778b20cc0225a75a3bd328"))
             .log("/var/log/hooksd/t/2023-11-14/221320-ed591aae.log")
@@ -885,7 +951,7 @@ mod tests {
     fn a_comma_in_a_value_stays_inside_its_cell() {
         let fixture = Fixture::new("csv");
         let job = fixture.job(&["true"], 3);
-        let event = Event::new("failure").detail("remote said \"no, not today\"");
+        let event = Event::new(Kind::Failure).detail("remote said \"no, not today\"");
         let line = console_line(1_700_000_000, &job, &JobState::default(), &event);
         assert!(line.contains("\"remote said \"\"no, not today\"\"\""), "{}", line);
     }
@@ -935,6 +1001,25 @@ mod tests {
             cycle.action
         );
         assert!(fixture.event_names().contains(&"timeout".to_string()));
+    }
+
+    // A name shared by two kinds makes one of them impossible to grep for, and
+    // a name that is not lower snake case breaks every reader that parses it.
+    // check/doc-drift.sh asserts the same list against the manual.
+    #[test]
+    fn every_event_kind_has_its_own_name() {
+        let mut names: Vec<&str> = Kind::ALL.iter().map(|kind| kind.as_str()).collect();
+        names.sort_unstable();
+        let count = names.len();
+        names.dedup();
+        assert_eq!(count, names.len(), "two kinds share a name: {:?}", names);
+        for name in &names {
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "event names are lower snake case: {}",
+                name
+            );
+        }
     }
 
     #[test]

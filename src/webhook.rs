@@ -182,7 +182,13 @@ fn handle(
     log: &(dyn Fn(&str) + Send + Sync),
 ) -> std::io::Result<()> {
     if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err() {
-        return respond(stream, LogTarget::none(peer), log, 400, "incomplete request\n");
+        return respond(
+            stream,
+            LogTarget::none(peer),
+            log,
+            Status::BadRequest,
+            "incomplete request\n",
+        );
     }
     let mut head = Vec::new();
     let mut buffer = [0u8; 1024];
@@ -193,7 +199,7 @@ fn handle(
                     stream,
                     LogTarget::from_head(&head, peer, trusted),
                     log,
-                    400,
+                    Status::BadRequest,
                     "incomplete request\n",
                 );
             }
@@ -208,7 +214,7 @@ fn handle(
                 stream,
                 LogTarget::from_head(&head, peer, trusted),
                 log,
-                431,
+                Status::HeadersTooLarge,
                 "headers too large\n",
             );
         }
@@ -218,7 +224,7 @@ fn handle(
             stream,
             LogTarget::from_head(&head, peer, trusted),
             log,
-            431,
+            Status::HeadersTooLarge,
             "headers too large\n",
         );
     }
@@ -230,29 +236,35 @@ fn handle(
     let request = match RequestLine::parse(text.lines().next().unwrap_or("")) {
         Some(request) => request,
         None => {
-            return respond(stream, LogTarget::none(peer), log, 400, "bad request line\n");
+            return respond(
+                stream,
+                LogTarget::none(peer),
+                log,
+                Status::BadRequest,
+                "bad request line\n",
+            );
         }
     };
     let target = LogTarget::from_request(&request, &text, peer, trusted);
     let is_post = request.method == "POST";
     if request.method != "GET" && !is_post {
-        return respond(stream, target, log, 405, "method not allowed\n");
+        return respond(stream, target, log, Status::MethodNotAllowed, "method not allowed\n");
     }
 
     let shared_ok = shared_secret_ok(&text, &request, &secret);
 
     if !shared_ok {
         if secret.is_empty() || !is_post {
-            return respond(stream, target, log, 401, "unauthorized\n");
+            return respond(stream, target, log, Status::Unauthorized, "unauthorized\n");
         }
         let Some(expected) = github_signature(&text) else {
-            return respond(stream, target, log, 401, "unauthorized\n");
+            return respond(stream, target, log, Status::Unauthorized, "unauthorized\n");
         };
         let Some(length) = content_length(&text) else {
-            return respond(stream, target, log, 400, "content-length required\n");
+            return respond(stream, target, log, Status::BadRequest, "content-length required\n");
         };
         if length > MAX_BODY {
-            return respond(stream, target, log, 413, "payload too large\n");
+            return respond(stream, target, log, Status::PayloadTooLarge, "payload too large\n");
         }
         if header_value(&text, "expect")
             .map(|value| value.eq_ignore_ascii_case("100-continue"))
@@ -260,7 +272,7 @@ fn handle(
             && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
                 || stream.flush().is_err())
         {
-            return respond(stream, target, log, 400, "incomplete request\n");
+            return respond(stream, target, log, Status::BadRequest, "incomplete request\n");
         }
 
         let mut mac = HmacSha256::new(secret.as_bytes());
@@ -273,7 +285,7 @@ fn handle(
             let want = remaining.min(buffer.len());
             let read = match stream.read(&mut buffer[..want]) {
                 Ok(0) | Err(_) => {
-                    return respond(stream, target, log, 400, "incomplete body\n");
+                    return respond(stream, target, log, Status::BadRequest, "incomplete body\n");
                 }
                 Ok(read) => read,
             };
@@ -281,17 +293,17 @@ fn handle(
             remaining -= read;
         }
         if !constant_time_eq(&mac.finish(), &expected) {
-            return respond(stream, target, log, 401, "unauthorized\n");
+            return respond(stream, target, log, Status::Unauthorized, "unauthorized\n");
         }
     }
     let id = match job_from_request(&request) {
         Some(id) => id,
-        None => return respond(stream, target, log, 404, "no job in the path\n"),
+        None => return respond(stream, target, log, Status::NotFound, "no job in the path\n"),
     };
     if on_hint(&id) {
-        respond(stream, target, log, 202, "checking\n")
+        respond(stream, target, log, Status::Accepted, "checking\n")
     } else {
-        respond(stream, target, log, 404, "unknown job or not a webhook job\n")
+        respond(stream, target, log, Status::NotFound, "unknown job or not a webhook job\n")
     }
 }
 
@@ -485,21 +497,22 @@ fn respond(
     mut stream: TcpStream,
     target: LogTarget,
     log: &(dyn Fn(&str) + Send + Sync),
-    status: u16,
+    status: Status,
     body: &str,
 ) -> std::io::Result<()> {
-    let reason = reason_phrase(status);
+    let reason = status.reason();
+    let code = status.code();
     log(&format!(
         "hooksd: webhook request from {}: {} {} -> {} {}",
         target.address(),
         target.method,
         target.path,
-        status,
+        code,
         reason
     ));
     let response = format!(
         "HTTP/1.1 {} {}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-        status,
+        code,
         reason,
         body.len(),
         body
@@ -508,17 +521,67 @@ fn respond(
     stream.flush()
 }
 
-fn reason_phrase(status: u16) -> &'static str {
-    match status {
-        202 => "Accepted",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        _ => "OK",
+// The statuses this endpoint can answer. A status that is not a variant here
+// cannot be written, so the wire format and the documented set are one list
+// rather than two that agree today.
+//
+// They did not agree once: the 415 branch and its reason phrase were deleted,
+// the verification skill went on saying "415 for a non-JSON content type" for a
+// release, and a verifier following it would have asserted on an answer the
+// program no longer gives.
+//
+// Adding a variant means adding it to the manual's section on webhooks; the
+// test below asserts that every variant is reachable, which is the part that
+// catches a status kept in the table after its branch went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    // The hint landed. Whether the job does anything is still the commit
+    // comparison's decision, which is why this is not 200.
+    Accepted,
+    BadRequest,
+    Unauthorized,
+    NotFound,
+    MethodNotAllowed,
+    PayloadTooLarge,
+    HeadersTooLarge,
+}
+
+impl Status {
+    pub fn code(self) -> u16 {
+        match self {
+            Status::Accepted => 202,
+            Status::BadRequest => 400,
+            Status::Unauthorized => 401,
+            Status::NotFound => 404,
+            Status::MethodNotAllowed => 405,
+            Status::PayloadTooLarge => 413,
+            Status::HeadersTooLarge => 431,
+        }
     }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Status::Accepted => "Accepted",
+            Status::BadRequest => "Bad Request",
+            Status::Unauthorized => "Unauthorized",
+            Status::NotFound => "Not Found",
+            Status::MethodNotAllowed => "Method Not Allowed",
+            Status::PayloadTooLarge => "Payload Too Large",
+            Status::HeadersTooLarge => "Request Header Fields Too Large",
+        }
+    }
+
+    // Every status, for the test that proves each one is reachable.
+    #[cfg(test)]
+    pub const ALL: [Status; 7] = [
+        Status::Accepted,
+        Status::BadRequest,
+        Status::Unauthorized,
+        Status::NotFound,
+        Status::MethodNotAllowed,
+        Status::PayloadTooLarge,
+        Status::HeadersTooLarge,
+    ];
 }
 
 #[cfg(test)]
@@ -1251,6 +1314,72 @@ mod tests {
         for line in lines.iter() {
             assert!(!line.contains(SECRET), "{}", line);
             assert!(!line.contains('?'), "{}", line);
+        }
+    }
+
+    // Every status the endpoint can answer is reachable, and its reason phrase
+    // matches the one the log line prints. A variant kept after the branch that
+    // produced it went (415 lived in the docs for a release after its branch
+    // was deleted) fails here, because nothing can produce it any more.
+    #[test]
+    fn every_status_is_reachable_and_named() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (log, lines) = logger();
+        let (port, stop, server) = start_server_with_log(SECRET, hint, log);
+
+        let mut seen = std::collections::BTreeSet::new();
+        let mut record = |response: &str| {
+            let code = response
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .expect("a status code");
+            let first_line = response.lines().next().unwrap_or("");
+            let reason = first_line
+                .split_once(' ')
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .map(|(_, reason)| reason.trim().to_string())
+                .unwrap_or_default();
+            let expected =
+                Status::ALL.iter().find(|s| s.code() == code).expect("documented status");
+            assert_eq!(reason, expected.reason(), "{}", response);
+            seen.insert(code);
+        };
+
+        record(&send(port, &format!("GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET)));
+        record(&send(port, "DELETE /hook/site HTTP/1.1\r\nhost: x\r\n\r\n"));
+        record(&send(port, "GET /hook/site HTTP/1.1\r\nhost: x\r\n\r\n"));
+        record(&send(port, &format!("GET /hook/nope?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET)));
+        record(&send_request(port, "GET /hook/site HTTP/1.1\r\n", true));
+        record(&send(
+            port,
+            &format!("GET /hook/site?k={} HTTP/1.1\r\nx: {}\r\n\r\n", SECRET, "a".repeat(MAX_HEAD)),
+        ));
+        // 413 only comes from a GitHub-authenticated body whose declared length
+        // is over the cap, so it needs a signature on the header alone.
+        let sig = "sha256=".to_string() + &"a".repeat(64);
+        record(&send(
+            port,
+            &format!(
+                "POST /hook/site HTTP/1.1\r\nhost: x\r\nx-hub-signature-256: {}\r\ncontent-length: {}\r\n\r\n",
+                sig,
+                MAX_BODY + 1
+            ),
+        ));
+
+        stop.stop();
+        server.join().expect("join").expect("serve");
+        let all: std::collections::BTreeSet<u16> = Status::ALL.iter().map(|s| s.code()).collect();
+        assert_eq!(seen, all, "every documented status must be reachable");
+        let lines = lines.lock().expect("lock");
+        for status in Status::ALL {
+            assert!(
+                lines.iter().any(|l| l.contains(&format!("{} {}", status.code(), status.reason()))),
+                "no log line for {} {}: {:?}",
+                status.code(),
+                status.reason(),
+                lines
+            );
         }
     }
 

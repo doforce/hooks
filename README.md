@@ -102,7 +102,7 @@ the shell that starts `hooksd`.
     systemctl enable --now hooksd
 
 The unit in `examples/` is the same one the script generates. It passes
-`--foreground`, which echoes one JSON line per event to stderr so events show
+`--foreground`, which echoes one CSV line per event to stderr so events show
 up in `journalctl -u hooksd`. It also deliberately omits
 `ProtectSystem=strict`: that would make everything outside a fixed list
 read-only, and the unit cannot know which directories your config names, so
@@ -296,7 +296,10 @@ Any one matching credential authenticates the request.
 A missing or wrong credential answers `401 Unauthorized`; an unknown id or a
 poll-mode job answers `404 Not Found`; a known webhook job answers
 `202 Accepted`. A malformed or incomplete request answers `400 Bad Request`,
-and headers over 16 KiB answer `431 Request Header Fields Too Large`.
+headers over 16 KiB answer `431 Request Header Fields Too Large`, and a
+GitHub-signed body declaring more than 25 MiB answers `413 Payload Too Large`.
+Those are every answer the endpoint gives; the `Status` type in the source is
+the same list, so a status cannot be documented without existing.
 
 Every webhook request attempt logs one line to stderr for its final response, so
 an operator can tell whether a webhook reached the daemon:

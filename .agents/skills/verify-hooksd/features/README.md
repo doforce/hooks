@@ -11,7 +11,7 @@ Verified so far: [poll-and-run](poll-and-run.md).
 | Poll and run | a new commit on a watched branch causes the commands to run once | [poll-and-run.md](poll-and-run.md) |
 | Config validation | a bad config is refused at startup with a pointed message | [config-validation.md](config-validation.md) |
 | Checkout sync | the working directory is brought to the branch tip before running | [checkout-sync.md](checkout-sync.md) |
-| Webhook hint | an authenticated JSON request wakes a webhook-mode job without polling | [webhook-hint.md](webhook-hint.md) |
+| Webhook hint | an authenticated request wakes a webhook-mode job without polling | [webhook-hint.md](webhook-hint.md) |
 | Log rotation | run output and events land in dated files and old days are pruned | [log-rotation.md](log-rotation.md) |
 
 Shared setup for all of them:

@@ -39,7 +39,7 @@ Build once:
 
     cd <repo root>
     cargo build --release        # target/release/hooksd
-    ./target/release/hooksd --version   # hooksd 1.0.0
+    ./target/release/hooksd --version   # hooksd <the Cargo.toml version>
 
 Four modes, and the choice matters for the proof:
 
@@ -108,8 +108,9 @@ Stable handles to drive on, all of them user-visible output rather than internal
   object per line in `<log_dir>/events/<date>.jsonl`, each carrying `job`,
   `dir` and `event` fields.
 - HTTP status from the webhook: `202` for a known webhook job, `401` for a
-  bad or missing secret or signature, `415` for a non-JSON content type, `404`
-  otherwise.
+  bad or missing secret or signature, `405` for a method other than GET/POST,
+  `404` for an unknown id or a poll-mode job, `400` for a malformed request,
+  `431` for headers over 16 KiB, `413` for a body over 25 MiB.
 
 Prefer asserting on those over exit codes alone, since exit 2 is a config
 rejection while exit 1 is a runtime failure.

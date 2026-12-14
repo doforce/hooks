@@ -55,6 +55,19 @@ if [ -s "$tmp/format" ]; then
   tr '\n' '\0' <"$tmp/format" | xargs -0 git add --
 fi
 
+# The rule checkers read the working tree, not the index, so they can pass a
+# commit whose staged version drifts. They are still worth running here: a
+# documentation commit is exactly the change clippy cannot see, and check/doc-drift.sh
+# is the only thing that notices a status or a key leaving the code. CI runs the
+# same scripts against a clean checkout, where the two cannot differ.
+for rule in check/*.sh; do
+  if ! out=$("$rule" 2>&1); then
+    printf '%s\n' "$out" >&2
+    echo "pre-commit: $rule failed" >&2
+    exit 1
+  fi
+done
+
 # The repository claims clippy is clean and check.sh fails on any warning.
 if ! out=$(cargo clippy --manifest-path Cargo.toml --quiet --all-targets 2>&1); then
   printf '%s\n' "$out" >&2
@@ -72,4 +85,4 @@ git diff --cached --check || {
   exit 1
 }
 
-echo "pre-commit: format, clippy and whitespace are clean"
+echo "pre-commit: rules, format, clippy and whitespace are clean"

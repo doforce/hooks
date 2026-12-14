@@ -33,7 +33,7 @@ usage: hooksd --config <file> [--check | --once | watch | serve [addr]]
   --once            cycle poll-mode jobs once, run what changed, then exit
   watch             poll poll-mode jobs forever (default)
   serve [addr]      run all jobs and accept webhooks for webhook jobs, default 127.0.0.1:8931
-  --foreground      keep logs on stderr instead of the state directory
+  --foreground      also echo events to stderr, one CSV line each
   -h, --help        show this text
   -V, --version     show the version
 ";

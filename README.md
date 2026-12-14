@@ -173,6 +173,7 @@ rest of the run. A single command can also be written inline.
 | `log_dir` | `<state_dir>/logs` | where run output and events live |
 | `keep_run_logs` | `30` | days of run output to keep, 0 disables pruning |
 | `keep_event_logs` | `90` | days of event log to keep, 0 disables pruning |
+| `webhook_trusted_proxies` | loopback only | peers whose `X-Forwarded-For` or `X-Real-IP` is believed for the webhook log line; addresses or CIDR ranges |
 | `jobs` | required | list of jobs |
 
 The webhook secret is not a config key. Set `HOOKS_SECRET` in the environment.
@@ -302,9 +303,19 @@ an operator can tell whether a webhook reached the daemon:
 
     hooksd: webhook request from 127.0.0.1:51234: GET /hook/docs -> 202 Accepted
 
-The line names the peer, method, path and status. The query string is never
-logged, so a `?k=` secret does not reach the journal, and control characters in
-the request line are replaced.
+When the request arrives through Caddy, nginx or another local reverse proxy,
+the line names the client address from the forwarding header and shows the TCP
+peer in parentheses, so a wrong proxy setting is visible:
+
+    hooksd: webhook request from 203.0.113.5 (peer 127.0.0.1:51234): GET /hook/docs -> 202 Accepted
+
+The client address comes from the rightmost `X-Forwarded-For` entry that is not
+itself a trusted proxy, falling back to `X-Real-IP`, and only when the TCP peer
+is in `webhook_trusted_proxies`. Any other peer is logged as itself, because a
+direct caller can set those headers too, and the headers never affect
+authentication or which job runs. The line names the method, path and status.
+The query string is never logged, so a `?k=` secret does not reach the journal,
+and control characters in the request line are replaced.
 
 To trigger from GitHub, add a webhook with the payload URL
 `https://your-host/hook/<job-id>` and the secret set to the same value as

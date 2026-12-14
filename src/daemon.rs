@@ -544,6 +544,7 @@ mod tests {
                 log_dir: self.base.join("logs"),
                 keep_run_logs: 30,
                 keep_event_logs: 90,
+                webhook_trusted_proxies: Vec::new(),
                 jobs: Vec::new(),
             }
         }

@@ -1,6 +1,7 @@
 // Config parsing and validation. Everything that crosses the file boundary is
 // parsed into a typed model here; the rest of the program trusts these types.
 
+use crate::clientip::{self, IpNet};
 use crate::value::Value;
 use crate::yaml;
 use std::collections::BTreeSet;
@@ -53,14 +54,18 @@ pub struct Config {
     pub log_dir: PathBuf,
     pub keep_run_logs: u32,
     pub keep_event_logs: u32,
+    // Peers whose forwarding headers are believed. Any other peer is logged as
+    // itself, because any caller can set a header.
+    pub webhook_trusted_proxies: Vec<IpNet>,
     pub jobs: Vec<Job>,
 }
 
-const TOP_KEYS: [&str; 5] = [
+const TOP_KEYS: [&str; 6] = [
     "state_dir",
     "log_dir",
     "keep_run_logs",
     "keep_event_logs",
+    "webhook_trusted_proxies",
     "jobs",
 ];
 
@@ -158,6 +163,36 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     if keep_run_logs > u32::MAX as u64 || keep_event_logs > u32::MAX as u64 {
         return Err("log retention is too large".to_string());
     }
+    let webhook_trusted_proxies = match root.get("webhook_trusted_proxies") {
+        Some(Value::Seq(items)) => {
+            let mut nets = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let text = item.as_str().ok_or_else(|| {
+                    format!(
+                        "webhook_trusted_proxies[{}] must be text, got {}",
+                        index,
+                        item.kind()
+                    )
+                })?;
+                let net = IpNet::parse(text).ok_or_else(|| {
+                    format!(
+                        "webhook_trusted_proxies[{}]: {:?} is not an IP address or CIDR range",
+                        index, text
+                    )
+                })?;
+                nets.push(net);
+            }
+            nets
+        }
+        Some(other) => {
+            return Err(format!(
+                "webhook_trusted_proxies must be a list of addresses or CIDR ranges, got {}",
+                other.kind()
+            ))
+        }
+        // Default: the reverse proxy a webhook job talks to is on the same host.
+        None => clientip::loopback(),
+    };
     let raw_jobs = match root.get("jobs") {
         Some(Value::Seq(items)) => items,
         Some(other) => return Err(format!("jobs must be a list, got {}", other.kind())),
@@ -182,6 +217,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
         log_dir,
         keep_run_logs: keep_run_logs as u32,
         keep_event_logs: keep_event_logs as u32,
+        webhook_trusted_proxies,
         jobs,
     })
 }
@@ -779,6 +815,40 @@ jobs:
             let err = parse_in(&text).unwrap_err();
             assert!(err.contains("only valid with"), "{}: {}", key, err);
         }
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_loopback() {
+        let cfg = parse_in(MINIMAL).expect("valid");
+        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("127.0.0.1".parse().unwrap())));
+        assert!(!cfg.webhook_trusted_proxies.iter().any(|net| net.contains("10.0.0.2".parse().unwrap())));
+    }
+
+    #[test]
+    fn trusted_proxies_accept_addresses_and_cidr_ranges() {
+        let cfg = parse_in(&format!(
+            "webhook_trusted_proxies:\n  - 203.0.113.5\n  - 10.0.0.0/8\n  - fd00::/8\n{}",
+            MINIMAL
+        ))
+        .expect("valid");
+        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("203.0.113.5".parse().unwrap())));
+        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("10.4.5.6".parse().unwrap())));
+        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("fd12::1".parse().unwrap())));
+        assert!(!cfg.webhook_trusted_proxies.iter().any(|net| net.contains("127.0.0.1".parse().unwrap())));
+    }
+
+    #[test]
+    fn an_unparseable_trusted_proxy_is_refused() {
+        let err = parse_in(&format!(
+            "webhook_trusted_proxies:\n  - 10.0.0.0/8\n  - nope\n{}",
+            MINIMAL
+        ))
+        .expect_err("must refuse");
+        assert!(err.contains("webhook_trusted_proxies[1]"), "{}", err);
+
+        let not_a_list = parse_in(&format!("webhook_trusted_proxies: 10.0.0.1\n{}", MINIMAL))
+            .expect_err("must refuse");
+        assert!(not_a_list.contains("must be a list"), "{}", not_a_list);
     }
 
     #[test]

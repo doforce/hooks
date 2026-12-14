@@ -3,6 +3,7 @@
 
 mod checkout;
 mod cli;
+mod clientip;
 mod config;
 mod daemon;
 mod events;
@@ -211,11 +212,12 @@ fn watch(
     let on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync> =
         Arc::new(move |id: &str| daemon::wake(&hint_table, id));
 
+    let trusted = config.webhook_trusted_proxies.clone();
     let server = addr.map(|addr| {
         let stop = stop.clone();
         let secret = secret.unwrap_or_default();
         thread::spawn(move || {
-            if let Err(e) = webhook::serve(&addr, stop, secret, on_hint) {
+            if let Err(e) = webhook::serve(&addr, stop, secret, trusted, on_hint) {
                 eprintln!("hooksd: webhook listener failed: {}", e);
                 std::process::exit(1);
             }
@@ -466,6 +468,7 @@ mod tests {
             state_dir,
             keep_run_logs: 30,
             keep_event_logs: 90,
+            webhook_trusted_proxies: Vec::new(),
             jobs: vec![job],
         }
     }
@@ -552,6 +555,7 @@ mod tests {
             log_dir: base.join("logs"),
             keep_run_logs: 30,
             keep_event_logs: 90,
+            webhook_trusted_proxies: Vec::new(),
             jobs: vec![job_at("a", &dir), job_at("b", &dir)],
         };
         let message = check_layout(&config).expect_err("must refuse");
@@ -569,6 +573,7 @@ mod tests {
             log_dir: base.join("logs"),
             keep_run_logs: 30,
             keep_event_logs: 90,
+            webhook_trusted_proxies: Vec::new(),
             jobs: vec![job_at("a", Path::new("rel"))],
         };
         let message = check_layout(&config).expect_err("must refuse");

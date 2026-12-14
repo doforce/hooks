@@ -7,9 +7,10 @@
 // all, and either method may carry its credential in the query string with no
 // content type.
 
+use crate::clientip::{self, IpNet};
 use crate::sha256::HmacSha256;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -76,11 +77,12 @@ pub fn serve(
     addr: &str,
     stop: Arc<AtomicBool>,
     secret: String,
+    trusted: Vec<IpNet>,
     on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     let log: Logger = Arc::new(|line: &str| eprintln!("{}", line));
-    serve_listener(listener, addr, stop, secret, on_hint, log)
+    serve_listener(listener, addr, stop, secret, trusted, on_hint, log)
 }
 
 // Takes an already bound listener so tests can learn the port without racing
@@ -91,9 +93,11 @@ fn serve_listener(
     addr: &str,
     stop: Arc<AtomicBool>,
     secret: String,
+    trusted: Vec<IpNet>,
     on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     log: Logger,
 ) -> std::io::Result<()> {
+    let trusted = Arc::new(trusted);
     listener.set_nonblocking(true)?;
     eprintln!("hooksd: webhook listener on http://{} version={}", addr, crate::VERSION);
     loop {
@@ -104,9 +108,11 @@ fn serve_listener(
             Ok((stream, peer)) => {
                 let on_hint = on_hint.clone();
                 let secret = secret.clone();
+                let trusted = trusted.clone();
                 let log = log.clone();
                 thread::spawn(move || {
-                    let _ = handle(stream, peer, secret, on_hint.as_ref(), log.as_ref());
+                    let _ =
+                        handle(stream, peer, secret, &trusted, on_hint.as_ref(), log.as_ref());
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -124,14 +130,14 @@ fn handle(
     mut stream: TcpStream,
     peer: SocketAddr,
     secret: String,
+    trusted: &[IpNet],
     on_hint: &(dyn Fn(&str) -> bool + Send + Sync),
     log: &(dyn Fn(&str) + Send + Sync),
 ) -> std::io::Result<()> {
     if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err() {
         return respond(
             stream,
-            peer,
-            LogTarget::none(),
+            LogTarget::none(peer),
             log,
             400,
             "incomplete request\n",
@@ -144,8 +150,7 @@ fn handle(
             Ok(0) | Err(_) => {
                 return respond(
                     stream,
-                    peer,
-                    LogTarget::from_head(&head),
+                    LogTarget::from_head(&head, peer, trusted),
                     log,
                     400,
                     "incomplete request\n",
@@ -160,8 +165,7 @@ fn handle(
         if head.len() > MAX_HEAD {
             return respond(
                 stream,
-                peer,
-                LogTarget::from_head(&head),
+                LogTarget::from_head(&head, peer, trusted),
                 log,
                 431,
                 "headers too large\n",
@@ -171,8 +175,7 @@ fn handle(
     if header_end > MAX_HEAD {
         return respond(
             stream,
-            peer,
-            LogTarget::from_head(&head),
+            LogTarget::from_head(&head, peer, trusted),
             log,
             431,
             "headers too large\n",
@@ -188,34 +191,33 @@ fn handle(
         None => {
             return respond(
                 stream,
-                peer,
-                LogTarget::none(),
+                LogTarget::none(peer),
                 log,
                 400,
                 "bad request line\n",
             );
         }
     };
-    let target = LogTarget::from_request(&request);
+    let target = LogTarget::from_request(&request, &text, peer, trusted);
     let is_post = request.method == "POST";
     if request.method != "GET" && !is_post {
-        return respond(stream, peer, target, log, 405, "method not allowed\n");
+        return respond(stream, target, log, 405, "method not allowed\n");
     }
 
     let shared_ok = shared_secret_ok(&text, &request, &secret);
 
     if !shared_ok {
         if secret.is_empty() || !is_post {
-            return respond(stream, peer, target, log, 401, "unauthorized\n");
+            return respond(stream, target, log, 401, "unauthorized\n");
         }
         let Some(expected) = github_signature(&text) else {
-            return respond(stream, peer, target, log, 401, "unauthorized\n");
+            return respond(stream, target, log, 401, "unauthorized\n");
         };
         let Some(length) = content_length(&text) else {
-            return respond(stream, peer, target, log, 400, "content-length required\n");
+            return respond(stream, target, log, 400, "content-length required\n");
         };
         if length > MAX_BODY {
-            return respond(stream, peer, target, log, 413, "payload too large\n");
+            return respond(stream, target, log, 413, "payload too large\n");
         }
         if header_value(&text, "expect")
             .map(|value| value.eq_ignore_ascii_case("100-continue"))
@@ -223,7 +225,7 @@ fn handle(
             && (stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
                 || stream.flush().is_err())
         {
-            return respond(stream, peer, target, log, 400, "incomplete request\n");
+            return respond(stream, target, log, 400, "incomplete request\n");
         }
 
         let mut mac = HmacSha256::new(secret.as_bytes());
@@ -236,7 +238,7 @@ fn handle(
             let want = remaining.min(buffer.len());
             let read = match stream.read(&mut buffer[..want]) {
                 Ok(0) | Err(_) => {
-                    return respond(stream, peer, target, log, 400, "incomplete body\n");
+                    return respond(stream, target, log, 400, "incomplete body\n");
                 }
                 Ok(read) => read,
             };
@@ -244,19 +246,18 @@ fn handle(
             remaining -= read;
         }
         if !constant_time_eq(&mac.finish(), &expected) {
-            return respond(stream, peer, target, log, 401, "unauthorized\n");
+            return respond(stream, target, log, 401, "unauthorized\n");
         }
     }
     let id = match job_from_request(&request) {
         Some(id) => id,
-        None => return respond(stream, peer, target, log, 404, "no job in the path\n"),
+        None => return respond(stream, target, log, 404, "no job in the path\n"),
     };
     if on_hint(&id) {
-        respond(stream, peer, target, log, 202, "checking\n")
+        respond(stream, target, log, 202, "checking\n")
     } else {
         respond(
             stream,
-            peer,
             target,
             log,
             404,
@@ -388,33 +389,60 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 // One log line per response, built from the method and query-free path. Control
 // characters are replaced because a crafted request line must not be able to
-// forge extra journal lines.
+// forge extra journal lines. The client address is an IpAddr, so it cannot carry
+// one, and it comes from a forwarding header only when the peer is trusted.
 struct LogTarget {
+    client: IpAddr,
+    peer: SocketAddr,
     method: String,
     path: String,
 }
 
 impl LogTarget {
-    fn none() -> Self {
+    fn none(peer: SocketAddr) -> Self {
         Self {
+            client: peer.ip(),
+            peer,
             method: "-".to_string(),
             path: "-".to_string(),
         }
     }
 
-    fn from_head(head: &[u8]) -> Self {
+    fn from_head(head: &[u8], peer: SocketAddr, trusted: &[IpNet]) -> Self {
         let text = String::from_utf8_lossy(head);
         let first_line = text.lines().next().unwrap_or("");
         match RequestLine::parse(first_line) {
-            Some(request) => Self::from_request(&request),
-            None => Self::none(),
+            Some(request) => Self::from_request(&request, &text, peer, trusted),
+            None => Self::none(peer),
         }
     }
 
-    fn from_request(request: &RequestLine<'_>) -> Self {
+    fn from_request(
+        request: &RequestLine<'_>,
+        head: &str,
+        peer: SocketAddr,
+        trusted: &[IpNet],
+    ) -> Self {
         Self {
+            client: clientip::resolve(
+                peer.ip(),
+                trusted,
+                header_value(head, "x-forwarded-for"),
+                header_value(head, "x-real-ip"),
+            ),
+            peer,
             method: sanitize_field(request.method),
             path: sanitize_field(request.path()),
+        }
+    }
+
+    // The peer is named too when it differs from the client, so a wrong
+    // trusted-proxy setting is visible instead of silently replaced.
+    fn address(&self) -> String {
+        if self.client == clientip::canonical(self.peer.ip()) {
+            self.peer.to_string()
+        } else {
+            format!("{} (peer {})", self.client, self.peer)
         }
     }
 }
@@ -433,7 +461,6 @@ fn sanitize_field(value: &str) -> String {
 
 fn respond(
     mut stream: TcpStream,
-    peer: SocketAddr,
     target: LogTarget,
     log: &(dyn Fn(&str) + Send + Sync),
     status: u16,
@@ -442,7 +469,11 @@ fn respond(
     let reason = reason_phrase(status);
     log(&format!(
         "hooksd: webhook request from {}: {} {} -> {} {}",
-        peer, target.method, target.path, status, reason
+        target.address(),
+        target.method,
+        target.path,
+        status,
+        reason
     ));
     let response = format!(
         "HTTP/1.1 {} {}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -484,6 +515,15 @@ mod tests {
         hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         log: Logger,
     ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<std::io::Result<()>>) {
+        start_server_with_trust(secret, clientip::loopback(), hint, log)
+    }
+
+    fn start_server_with_trust(
+        secret: &str,
+        trusted: Vec<IpNet>,
+        hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+        log: Logger,
+    ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<std::io::Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let addr = format!("127.0.0.1:{}", port);
@@ -491,7 +531,7 @@ mod tests {
         let stop_for_server = stop.clone();
         let secret = secret.to_string();
         let server = thread::spawn(move || {
-            serve_listener(listener, &addr, stop_for_server, secret, hint, log)
+            serve_listener(listener, &addr, stop_for_server, secret, trusted, hint, log)
         });
         (port, stop, server)
     }
@@ -607,23 +647,25 @@ mod tests {
 
     #[test]
     fn logged_targets_drop_the_query_and_sanitize_control_characters() {
-        let partial = LogTarget::from_head(b"GET /hook/site?k=SECRET");
+        let peer = SocketAddr::from(([127, 0, 0, 1], 52000));
+        let trust = clientip::loopback();
+        let partial = LogTarget::from_head(b"GET /hook/site?k=SECRET", peer, &trust);
         assert_eq!(partial.method, "GET");
         assert_eq!(partial.path, "/hook/site");
 
-        let control = LogTarget::from_head(b"GET /hook/\x1b[31msite HTTP/1.1\r\n");
+        let control = LogTarget::from_head(b"GET /hook/\x1b[31msite HTTP/1.1\r\n", peer, &trust);
         assert_eq!(control.path, "/hook/?[31msite");
         assert!(!control.path.chars().any(|c| c.is_control()));
 
-        let malformed = LogTarget::from_head(b"GET/hook/site?k=SECRET HTTP/1.1\r\n");
+        let malformed = LogTarget::from_head(b"GET/hook/site?k=SECRET HTTP/1.1\r\n", peer, &trust);
         assert_eq!(malformed.method, "GET/hook/site");
         assert!(!malformed.method.contains("SECRET"));
 
-        let newline = LogTarget::from_head(b"GET /hook/site HTTP/1.1\r\nfake");
+        let newline = LogTarget::from_head(b"GET /hook/site HTTP/1.1\r\nfake", peer, &trust);
         assert_eq!(newline.method, "GET");
         assert_eq!(newline.path, "/hook/site");
 
-        let none = LogTarget::from_head(b"");
+        let none = LogTarget::from_head(b"", peer, &trust);
         assert_eq!((none.method.as_str(), none.path.as_str()), ("-", "-"));
     }
 
@@ -1080,6 +1122,112 @@ mod tests {
     }
 
     #[test]
+    fn a_loopback_proxy_logs_the_forwarded_client_and_keeps_the_peer_visible() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (log, lines) = logger();
+        let (port, stop, server) =
+            start_server_with_trust(SECRET, clientip::loopback(), hint, log);
+
+        let response = send(
+            port,
+            &format!(
+                "GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\nx-forwarded-for: 203.0.113.5, 10.0.0.1\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        let lines = lines.lock().expect("lock");
+        assert_eq!(lines.len(), 1, "{:?}", lines);
+        assert!(
+            lines[0].starts_with("hooksd: webhook request from 10.0.0.1 (peer 127.0.0.1:"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("GET /hook/site -> 202 Accepted"), "{}", lines[0]);
+        assert!(!lines[0].contains(SECRET), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_trusted_proxy_with_only_x_real_ip_logs_that_address() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (log, lines) = logger();
+        let (port, stop, server) =
+            start_server_with_trust(SECRET, clientip::loopback(), hint, log);
+
+        let response = send(
+            port,
+            &format!(
+                "GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\nx-real-ip: 203.0.113.9\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        let lines = lines.lock().expect("lock");
+        assert!(
+            lines[0].starts_with("hooksd: webhook request from 203.0.113.9 (peer 127.0.0.1:"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn a_peer_outside_the_trusted_list_cannot_spoof_the_logged_address() {
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
+        let (log, lines) = logger();
+        let (port, stop, server) = start_server_with_trust(SECRET, Vec::new(), hint, log);
+
+        let response = send(
+            port,
+            &format!(
+                "GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\nx-forwarded-for: 203.0.113.5\r\nx-real-ip: 203.0.113.6\r\n\r\n",
+                SECRET
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        let lines = lines.lock().expect("lock");
+        assert!(
+            lines[0].starts_with("hooksd: webhook request from 127.0.0.1:"),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("203.0.113"), "{}", lines[0]);
+        assert!(!lines[0].contains("peer"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn a_forwarding_header_supplies_no_credential() {
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let seen_for_hint = seen.clone();
+        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
+            if id == "site" {
+                *seen_for_hint.lock().expect("lock") += 1;
+            }
+            id == "site"
+        });
+        let (port, stop, server) =
+            start_server_with_trust(SECRET, clientip::loopback(), hint, Arc::new(|_: &str| {}));
+
+        let spoofed_unknown = send(
+            port,
+            "GET /hook/nope?k=wrong HTTP/1.1\r\nhost: x\r\nx-forwarded-for: 127.0.0.1\r\n\r\n",
+        );
+        assert!(spoofed_unknown.starts_with("HTTP/1.1 401"), "{}", spoofed_unknown);
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("join").expect("serve");
+        assert_eq!(*seen.lock().expect("lock"), 0);
+    }
+
+    #[test]
     fn logs_incomplete_and_oversized_requests() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
         let (log, lines) = logger();
@@ -1127,7 +1275,13 @@ mod tests {
         let taken = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = taken.local_addr().expect("addr").to_string();
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
-        let result = serve(&addr, Arc::new(AtomicBool::new(false)), SECRET.to_string(), hint);
+        let result = serve(
+            &addr,
+            Arc::new(AtomicBool::new(false)),
+            SECRET.to_string(),
+            clientip::loopback(),
+            hint,
+        );
         assert!(result.is_err(), "binding twice must fail");
     }
 }

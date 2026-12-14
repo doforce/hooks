@@ -13,8 +13,11 @@
   HMAC over the raw body.
 - Answers 202 for a known webhook job, 401 for a missing/wrong credential, 405
   for an unsupported method, and 404 for an unknown id or a poll-mode job.
-- Logs one console line per request with peer, method, path without its query
+- Logs one console line per request with client, method, path without its query
   string, and status, so a webhook delivery can be seen without leaking `?k=`.
+  Through a local reverse proxy the line reads `from <client> (peer <ip:port>)`,
+  where the client comes from `X-Forwarded-For` then `X-Real-IP` because the
+  peer is loopback; a peer outside `webhook_trusted_proxies` is logged as itself.
 - Reads the body only to verify the GitHub signature. The payload never authorises
   work, only the commit comparison does.
 

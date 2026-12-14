@@ -70,8 +70,12 @@ credential authenticates. A config with any webhook job requires a non-empty
 `HOOKS_SECRET`; startup refuses it otherwise, and `webhook_secret` in jobs.yaml
 is an unknown key. The body is read only to verify the GitHub signature, never
 to decide what work to do. Every request attempt logs one console line naming
-the peer, method, path without its query string, and response status; the query
-string is never logged because it may carry the secret. Even after
+the client, method, path without its query string, and response status; the query
+string is never logged because it may carry the secret. The client address is
+taken from `X-Forwarded-For` (nearest untrusted entry) then `X-Real-IP` only when
+the TCP peer is in `webhook_trusted_proxies`, which defaults to loopback, so a
+direct caller cannot spoof the log line and no forwarding header ever affects
+authentication or job selection. Even after
 authentication, safety comes from the commit comparison being the only thing
 that authorises work, so a webhook can do no more than make the program ask git
 once. Keep it that way: authenticating the hint must not make it authoritative,

@@ -45,9 +45,9 @@ Four modes, and the choice matters for the proof:
 | mode | what it does | use it when |
 | --- | --- | --- |
 | `--config F --check` | validates and prints the plan, changes nothing | before anything else, and to prove rejection |
-| `--config F --once` | polls every job once, runs what changed, exits 0 | proving run and checkout behaviour deterministically |
-| `--config F watch` | polls forever | proving polling itself works |
-| `--config F serve [addr]` | polls forever and accepts webhook hints | proving the webhook |
+| `--config F --once` | cycles poll-mode jobs once, runs what changed, exits 0 | proving run and checkout behaviour deterministically |
+| `--config F watch` | polls poll-mode jobs forever | proving polling itself works |
+| `--config F serve [addr]` | runs all jobs and accepts webhooks for webhook jobs | proving the webhook |
 
 `--once` is the right default for a proof: it has a definite end, and two calls
 in a row show both "it ran" and "it did not run again".
@@ -88,6 +88,7 @@ follows:
         branch: main
         dir: $base/site
         sync: checkout
+        mode: poll
         poll: 5
         run: "printf '%s\n' \"$(git rev-parse HEAD)\" > deployed.txt"
     YAML
@@ -105,7 +106,8 @@ Stable handles to drive on, all of them user-visible output rather than internal
 - Events, one CSV line per event on stderr with `--foreground` and one JSON
   object per line in `<log_dir>/events/<date>.jsonl`, each carrying `job`,
   `dir` and `event` fields.
-- HTTP status from the webhook: `202` for a known job, `404` otherwise.
+- HTTP status from the webhook: `202` for a known webhook job, `401` for a
+  bad or missing secret, `415` for a non-JSON content type, `404` otherwise.
 
 Prefer asserting on those over exit codes alone, since exit 2 is a config
 rejection while exit 1 is a runtime failure.

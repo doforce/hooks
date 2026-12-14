@@ -15,6 +15,14 @@ pub enum Sync {
     Checkout { clean: bool },
 }
 
+// How a job notices a moved branch. A job uses exactly one: poll jobs own a
+// timer thread, webhook jobs wait to be named by an authenticated request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Poll,
+    Webhook,
+}
+
 #[derive(Debug, Clone)]
 pub struct Job {
     pub id: String,
@@ -22,6 +30,7 @@ pub struct Job {
     pub branch: String,
     pub dir: PathBuf,
     pub sync: Sync,
+    pub mode: Mode,
     pub commands: Vec<String>,
     pub poll: Duration,
     pub timeout: Duration,
@@ -44,23 +53,27 @@ pub struct Config {
     pub log_dir: PathBuf,
     pub keep_run_logs: u32,
     pub keep_event_logs: u32,
+    // Required when any job uses Mode::Webhook. Absent is fine for poll-only configs.
+    pub webhook_secret: Option<String>,
     pub jobs: Vec<Job>,
 }
 
-const TOP_KEYS: [&str; 5] = [
+const TOP_KEYS: [&str; 6] = [
     "state_dir",
     "log_dir",
     "keep_run_logs",
     "keep_event_logs",
+    "webhook_secret",
     "jobs",
 ];
-const JOB_KEYS: [&str; 13] = [
+const JOB_KEYS: [&str; 14] = [
     "id",
     "url",
     "branch",
     "dir",
     "sync",
     "clean",
+    "mode",
     "run",
     "poll",
     "timeout",
@@ -146,6 +159,17 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
     if keep_run_logs > u32::MAX as u64 || keep_event_logs > u32::MAX as u64 {
         return Err("log retention is too large".to_string());
     }
+    let webhook_secret = match root.get("webhook_secret") {
+        Some(Value::Str(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Str(_)) => return Err("webhook_secret must not be empty".to_string()),
+        Some(other) => {
+            return Err(format!(
+                "webhook_secret must be text, got {}",
+                other.kind()
+            ))
+        }
+        None => None,
+    };
 
     let raw_jobs = match root.get("jobs") {
         Some(Value::Seq(items)) => items,
@@ -166,11 +190,18 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
         jobs.push(job);
     }
 
+    if jobs.iter().any(|job| job.mode == Mode::Webhook) && webhook_secret.is_none() {
+        return Err(
+            "webhook_secret is required when any job uses \"mode: webhook\"".to_string(),
+        );
+    }
+
     Ok(Config {
         state_dir,
         log_dir,
         keep_run_logs: keep_run_logs as u32,
         keep_event_logs: keep_event_logs as u32,
+        webhook_secret,
         jobs,
     })
 }
@@ -241,6 +272,35 @@ fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
         return Err(format!("{}: run[{}] is blank", where_, blank));
     }
 
+    let mode = match raw.get("mode") {
+        Some(Value::Str(s)) if s == "poll" => Mode::Poll,
+        Some(Value::Str(s)) if s == "webhook" => Mode::Webhook,
+        Some(Value::Str(s)) => {
+            return Err(format!(
+                "{}: mode must be \"poll\" or \"webhook\", got {:?}",
+                where_, s
+            ))
+        }
+        Some(other) => {
+            return Err(format!(
+                "{}: mode must be \"poll\" or \"webhook\", got {}",
+                where_,
+                other.kind()
+            ))
+        }
+        None => Mode::Poll,
+    };
+    if mode == Mode::Webhook {
+        for key in ["poll", "retry"] {
+            if raw.get(key).is_some() {
+                return Err(format!(
+                    "{}: {} is only valid with \"mode: poll\"",
+                    where_, key
+                ));
+            }
+        }
+    }
+
     let clean = match raw.get("clean") {
         Some(v) => v
             .as_bool()
@@ -295,6 +355,7 @@ fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
         branch,
         dir,
         sync,
+        mode,
         commands,
         poll: Duration::from_secs(poll),
         timeout: Duration::from_secs(timeout),
@@ -386,6 +447,7 @@ jobs:
         assert_eq!(job.refname(), "refs/heads/main");
         assert_eq!(job.commands, vec!["make build".to_string()]);
         assert_eq!(job.sync, Sync::Run);
+        assert_eq!(job.mode, Mode::Poll);
         assert_eq!(job.poll, Duration::from_secs(DEFAULT_POLL));
         assert_eq!(job.timeout, Duration::from_secs(DEFAULT_TIMEOUT));
         assert_eq!(job.retry, Duration::from_secs(DEFAULT_RETRY));
@@ -636,5 +698,95 @@ jobs:
     fn reports_the_line_of_a_yaml_mistake() {
         let err = parse_in("jobs:\n  - id: a\n   run: broken\n").unwrap_err();
         assert!(err.contains("line"), "{}", err);
+    }
+
+    #[test]
+    fn accepts_a_webhook_job_when_a_secret_is_configured() {
+        let cfg = parse_in("\
+webhook_secret: s3cret
+jobs:
+  - id: site
+    mode: webhook
+    url: git@example.com:me/site.git
+    branch: main
+    dir: /srv/site
+    run: make build
+")
+        .expect("valid");
+        assert_eq!(cfg.jobs[0].mode, Mode::Webhook);
+        assert_eq!(cfg.webhook_secret.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn rejects_a_webhook_job_without_a_secret() {
+        let err = parse_in("\
+jobs:
+  - id: site
+    mode: webhook
+    url: git@example.com:me/site.git
+    branch: main
+    dir: /srv/site
+    run: make build
+")
+        .unwrap_err();
+        assert!(err.contains("webhook_secret is required"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_an_empty_secret() {
+        let err = parse_in("\
+webhook_secret: \"\"
+jobs:
+  - id: site
+    mode: webhook
+    url: u
+    branch: main
+    dir: /d
+    run: \"true\"
+")
+        .unwrap_err();
+        assert!(err.contains("must not be empty"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_an_unknown_mode() {
+        let err = parse_in("\
+jobs:
+  - id: site
+    mode: both
+    url: u
+    branch: main
+    dir: /d
+    run: \"true\"
+")
+        .unwrap_err();
+        assert!(err.contains("mode must be"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_poll_settings_on_a_webhook_job() {
+        for key in ["poll", "retry"] {
+            let text = format!(
+                "webhook_secret: s\njobs:\n  - id: site\n    mode: webhook\n    url: u\n    branch: main\n    dir: /d\n    run: \"true\"\n    {}: 30\n",
+                key
+            );
+            let err = parse_in(&text).unwrap_err();
+            assert!(err.contains("only valid with"), "{}: {}", key, err);
+        }
+    }
+
+    #[test]
+    fn a_poll_only_config_needs_no_secret() {
+        let cfg = parse_in("\
+jobs:
+  - id: site
+    mode: poll
+    url: u
+    branch: main
+    dir: /d
+    run: \"true\"
+")
+        .expect("valid");
+        assert_eq!(cfg.webhook_secret, None);
     }
 }

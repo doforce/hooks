@@ -1,7 +1,7 @@
 #!/bin/sh
 # Code changes bump the package version in the same change.
 #
-# Startup prints the version on the webhook line, so the journal is the
+# Startup prints the version on the webhook listener line, so the journal is the
 # operator's evidence for which build is running. Code that moves without a
 # bump leaves that line naming the old build while the new binary serves, and
 # the next diagnosis starts from a fact that is no longer true.

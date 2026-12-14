@@ -169,7 +169,7 @@ fn git(job: &Job, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Sync;
+    use crate::config::{Mode, Sync};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -213,6 +213,7 @@ mod tests {
                 branch: "main".to_string(),
                 dir: self.dir.clone(),
                 sync: Sync::Checkout { clean },
+                mode: Mode::Poll,
                 commands: vec!["true".to_string()],
                 poll: Duration::from_secs(5),
                 timeout: Duration::from_secs(60),

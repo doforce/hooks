@@ -54,12 +54,20 @@ job's directory, so a path that resolves correctly at startup can point
 somewhere else at run time. Two paths are compared for overlap only after
 symlinks are resolved, or the overlap is missed.
 
-**The webhook is an unauthenticated hint.** Its body is meaningless and no
-signature is checked. Safety comes from the commit comparison being the only
-thing that authorises work, so a forged request can do no more than make the
-program ask git once. Keep it that way: authenticating the hint would not make
-it authoritative, and making it authoritative would put a second decision in
-front of the only one that should exist.
+**A job has exactly one trigger mode.** Poll jobs own a polling thread and are
+never triggered by webhooks. Webhook jobs own no polling timer, are not probed at
+startup, and run only when a webhook names them. Running both modes for one job
+wastes probes and makes behaviour depend on which trigger arrives first.
+
+**The webhook is an authenticated hint, and its body is meaningless.** A request
+must name `application/json` as its content type and present the
+`webhook_secret` configured in jobs.yaml, and a config with any webhook job must
+configure a non-empty secret. Refusing a config without one is part of the
+boundary. Even after authentication, safety comes from the commit comparison
+being the only thing that authorises work, so a webhook can do no more than make
+the program ask git once. Keep it that way: authenticating the hint must not make
+it authoritative, or a second decision would slip in front of the only one that
+should exist.
 
 **Updating a working directory checks out the branch and moves it forward.** The
 job owns `branch` in that directory, so the directory ends up on the branch, at

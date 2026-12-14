@@ -389,9 +389,10 @@ fn short_len(sha: &str) -> usize {
     }
 }
 
-// One job's loop. The receiver is both the timer and the webhook channel: a
-// message means "look now", a timeout means "the poll interval elapsed".
-pub fn job_loop(job: Job, engine: Arc<Engine>, wake: mpsc::Receiver<()>) {
+// One poll job's loop: probe now, then wait out the poll interval in slices so
+// a stop signal is noticed even when the interval is minutes long. Only jobs in
+// Mode::Poll get this thread.
+pub fn job_loop(job: Job, engine: Arc<Engine>) {
     let stop = engine.stop_flag();
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -405,8 +406,6 @@ pub fn job_loop(job: Job, engine: Arc<Engine>, wake: mpsc::Receiver<()>) {
             wait = wait.max(job.retry);
         }
         let deadline = Instant::now() + wait;
-        // Wait for a hint or the deadline, in slices so a stop signal is noticed
-        // even when the poll interval is long.
         while Instant::now() < deadline {
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -414,16 +413,36 @@ pub fn job_loop(job: Job, engine: Arc<Engine>, wake: mpsc::Receiver<()>) {
             let slice = deadline
                 .saturating_duration_since(Instant::now())
                 .min(SLEEP_SLICE);
-            match wake.recv_timeout(slice) {
-                Ok(()) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(SLEEP_SLICE),
-            }
+            thread::sleep(slice);
         }
     }
 }
 
-// Shared table of wake channels, so the webhook thread can nudge a job.
+// One webhook job's loop. It has no timer and never probes on its own: it waits
+// for the webhook listener to send a trigger, and stops promptly on shutdown.
+pub fn webhook_loop(job: Job, engine: Arc<Engine>, wake: mpsc::Receiver<()>) {
+    let stop = engine.stop_flag();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match wake.recv_timeout(SLEEP_SLICE) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                thread::sleep(SLEEP_SLICE);
+                continue;
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        engine.cycle(&job);
+    }
+}
+
+// Shared table of wake channels for webhook jobs, so the webhook thread can
+// trigger a job. Poll jobs are deliberately absent, so a webhook cannot nudge them.
 pub type WakeTable = Arc<Mutex<Vec<(String, mpsc::Sender<()>)>>>;
 
 pub fn wake(table: &WakeTable, id: &str) -> bool {
@@ -482,6 +501,7 @@ mod tests {
                 branch: "main".to_string(),
                 dir: self.base.clone(),
                 sync: Sync::Run,
+                mode: crate::config::Mode::Poll,
                 commands: commands.iter().map(|c| c.to_string()).collect(),
                 poll: Duration::from_secs(5),
                 timeout: Duration::from_secs(30),
@@ -498,6 +518,7 @@ mod tests {
                 log_dir: self.base.join("logs"),
                 keep_run_logs: 30,
                 keep_event_logs: 90,
+                webhook_secret: None,
                 jobs: Vec::new(),
             }
         }
@@ -836,13 +857,34 @@ mod tests {
         let fixture = Fixture::new("stoploop");
         let engine = Arc::new(fixture.engine());
         let stop = engine.stop_flag();
-        let (tx, rx) = mpsc::channel();
         let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
-        let handle = thread::spawn(move || job_loop(job, engine, rx));
+        let handle = thread::spawn(move || job_loop(job, engine));
         thread::sleep(Duration::from_millis(300));
         assert_eq!(fixture.run_count(), 1);
         stop.store(true, Ordering::SeqCst);
-        let _ = tx.send(());
+        handle.join().expect("join");
+        assert_eq!(fixture.run_count(), 1, "no run after stopping");
+    }
+
+    #[test]
+    fn a_webhook_loop_waits_for_a_trigger_before_cycling() {
+        let fixture = Fixture::new("webhookloop");
+        let engine = Arc::new(fixture.engine());
+        let stop = engine.stop_flag();
+        let (tx, rx) = mpsc::channel();
+        let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        let handle = thread::spawn(move || webhook_loop(job, engine, rx));
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(fixture.run_count(), 0, "webhook jobs do not poll on startup");
+        tx.send(()).expect("trigger");
+        for _ in 0..100 {
+            if fixture.run_count() == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fixture.run_count(), 1, "a trigger runs one cycle");
+        stop.store(true, Ordering::SeqCst);
         handle.join().expect("join");
         assert_eq!(fixture.run_count(), 1, "no run after stopping");
     }

@@ -288,7 +288,7 @@ fn send_checked(pgid: i32, signal: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Sync;
+    use crate::config::{Mode, Sync};
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -302,6 +302,7 @@ mod tests {
             branch: "main".to_string(),
             dir: dir.to_path_buf(),
             sync: Sync::Run,
+            mode: Mode::Poll,
             commands: commands.iter().map(|c| c.to_string()).collect(),
             poll: Duration::from_secs(5),
             timeout: Duration::from_secs(timeout),

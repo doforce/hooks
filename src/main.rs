@@ -87,6 +87,15 @@ fn run(options: cli::Cli) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if options.mode == cli::Mode::Watch
+        && config.jobs.iter().any(|job| job.mode == config::Mode::Webhook)
+    {
+        eprintln!(
+            "hooksd: config has webhook-mode job(s); start with \"serve [addr]\" so they can receive webhooks"
+        );
+        return ExitCode::from(2);
+    }
+
     if let Err(message) = lock_instance(&config.state_dir) {
         eprintln!("hooksd: {}", message);
         return ExitCode::from(1);
@@ -116,6 +125,10 @@ fn run(options: cli::Cli) -> ExitCode {
     let code = match options.mode.clone() {
         cli::Mode::Once => {
             for job in &config.jobs {
+                if job.mode == config::Mode::Webhook {
+                    println!("{}: skipped (webhook mode)", job.id);
+                    continue;
+                }
                 let cycle = engine.cycle(job);
                 let at = match &cycle.sha {
                     Some(sha) => format!(" at {}", &sha[..8.min(sha.len())]),
@@ -149,15 +162,33 @@ fn watch(config: &config::Config, engine: Arc<daemon::Engine>, addr: Option<Stri
     let stop = engine.stop_flag();
     let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
     let mut loops = Vec::new();
+    let mut poll_jobs = 0usize;
+    let mut webhook_jobs = 0usize;
 
     for job in &config.jobs {
-        let (tx, rx) = mpsc::channel();
-        table.lock().expect("wake table").push((job.id.clone(), tx));
-        let engine = engine.clone();
-        let job = job.clone();
-        loops.push(thread::spawn(move || daemon::job_loop(job, engine, rx)));
+        match job.mode {
+            config::Mode::Poll => {
+                poll_jobs += 1;
+                let engine = engine.clone();
+                let job = job.clone();
+                loops.push(thread::spawn(move || daemon::job_loop(job, engine)));
+            }
+            config::Mode::Webhook => {
+                webhook_jobs += 1;
+                let (tx, rx) = mpsc::channel();
+                table.lock().expect("wake table").push((job.id.clone(), tx));
+                let engine = engine.clone();
+                let job = job.clone();
+                loops.push(thread::spawn(move || daemon::webhook_loop(job, engine, rx)));
+            }
+        }
     }
-    eprintln!("hooksd: watching {} job(s)", config.jobs.len());
+    eprintln!(
+        "hooksd: watching {} job(s) ({} poll, {} webhook)",
+        config.jobs.len(),
+        poll_jobs,
+        webhook_jobs
+    );
 
     let hint_table = table.clone();
     let on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync> =
@@ -165,8 +196,9 @@ fn watch(config: &config::Config, engine: Arc<daemon::Engine>, addr: Option<Stri
 
     let server = addr.map(|addr| {
         let stop = stop.clone();
+        let secret = config.webhook_secret.clone().unwrap_or_default();
         thread::spawn(move || {
-            if let Err(e) = webhook::serve(&addr, stop, on_hint) {
+            if let Err(e) = webhook::serve(&addr, stop, secret, on_hint) {
                 eprintln!("hooksd: webhook listener failed: {}", e);
                 std::process::exit(1);
             }
@@ -360,16 +392,23 @@ fn report(config: &config::Config) {
             config::Sync::Checkout { clean: true } => "checkout+clean",
             config::Sync::Checkout { clean: false } => "checkout",
         };
+        let trigger = match job.mode {
+            config::Mode::Poll => format!(
+                "mode poll, poll {}s, retry {}s",
+                job.poll.as_secs(),
+                job.retry.as_secs()
+            ),
+            config::Mode::Webhook => "mode webhook".to_string(),
+        };
         println!(
-            "{}: {} {} [{}] -> {} ({} command(s), poll {}s, retry {}s, attempts {})",
+            "{}: {} {} [{}] -> {} ({} command(s), {}, attempts {})",
             job.id,
             job.url,
             job.refname(),
             sync,
             job.dir.display(),
             job.commands.len(),
-            job.poll.as_secs(),
-            job.retry.as_secs(),
+            trigger,
             job.max_attempts
         );
     }
@@ -391,6 +430,7 @@ mod tests {
             branch: "main".to_string(),
             dir: dir.to_path_buf(),
             sync: Sync::Run,
+            mode: config::Mode::Poll,
             commands: vec!["true".to_string()],
             poll: std::time::Duration::from_secs(60),
             timeout: std::time::Duration::from_secs(1800),
@@ -409,6 +449,7 @@ mod tests {
             state_dir,
             keep_run_logs: 30,
             keep_event_logs: 90,
+            webhook_secret: None,
             jobs: vec![job],
         }
     }
@@ -495,6 +536,7 @@ mod tests {
             log_dir: base.join("logs"),
             keep_run_logs: 30,
             keep_event_logs: 90,
+            webhook_secret: None,
             jobs: vec![job_at("a", &dir), job_at("b", &dir)],
         };
         let message = check_layout(&config).expect_err("must refuse");
@@ -512,6 +554,7 @@ mod tests {
             log_dir: base.join("logs"),
             keep_run_logs: 30,
             keep_event_logs: 90,
+            webhook_secret: None,
             jobs: vec![job_at("a", Path::new("rel"))],
         };
         let message = check_layout(&config).expect_err("must refuse");

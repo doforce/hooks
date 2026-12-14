@@ -28,6 +28,7 @@ full user story is "I pushed, my server did the thing, and it did it once."
         branch: main
         dir: $base/site
         sync: checkout
+        mode: poll
         poll: 5
         run:
           - echo "deployed" 

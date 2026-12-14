@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 # --foreground echoes one CSV line per event to stderr, which is what ends up in
 # the journal. Without it only the lifecycle lines are visible there.
+# serve runs poll-mode jobs on their timer and wakes webhook-mode jobs on requests.
 ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.yaml serve 127.0.0.1:8931 --foreground
 StandardOutput=journal
 StandardError=journal

@@ -5,17 +5,21 @@ third-party crates, and no runtime dependency beyond git and /bin/sh.
 
 ## What it does
 
-Each job names a repository, a branch, a directory, and one or more commands. The
-daemon asks git for the branch's current commit, compares it with the last commit
-it fully processed, and runs the commands in that directory when the two differ.
+Each job names a repository, a branch, a directory, and one or more commands. Each
+job also chooses one mode: `poll` jobs are checked on a timer, while `webhook` jobs
+are never polled and run only when an authenticated webhook names them. The daemon
+asks git for the branch's current commit, compares it with the last commit it
+fully processed, and runs the commands in that directory when the two differ.
 A command that succeeds marks the commit as done. A command that fails is retried,
 and after max_attempts the job gives up until the branch moves again.
 
 ## How it decides
 
 One poll is one `git ls-remote` against the remote, and the sha it returns is
-compared with the sha recorded in `state/`. Nothing else decides anything,
-which is why a forged webhook cannot cause a deploy.
+compared with the sha recorded in `state/`. Poll jobs pay that cost on their
+interval; webhook jobs pay it only when a valid webhook arrives. Nothing else
+decides anything, which is why even a valid webhook cannot cause a deploy on its
+own.
 
     git ls-remote --heads <url> refs/heads/<branch>
 
@@ -123,6 +127,7 @@ working directory.
     log_dir: logs
     keep_run_logs: 30
     keep_event_logs: 90
+    webhook_secret: replace-with-a-long-random-secret
 
     jobs:
       - id: site
@@ -130,6 +135,7 @@ working directory.
         branch: main
         dir: /srv/site
         sync: checkout
+        mode: poll
         poll: 30
         timeout: 600
         retry: 60
@@ -138,6 +144,13 @@ working directory.
           - npm ci
           - npm run build
           - systemctl reload nginx
+
+      - id: docs
+        url: https://github.com/me/docs.git
+        branch: release
+        dir: /srv/docs
+        mode: webhook
+        run: "make publish"
 
 `run` takes a string or a list. Commands run in order through /bin/sh, with the
 job's directory as the working directory, and the first non-zero exit stops the
@@ -149,6 +162,7 @@ rest of the run. A single command can also be written inline.
 | `log_dir` | `<state_dir>/logs` | where run output and events live |
 | `keep_run_logs` | `30` | days of run output to keep, 0 disables pruning |
 | `keep_event_logs` | `90` | days of event log to keep, 0 disables pruning |
+| `webhook_secret` | required with a webhook job | shared secret checked on every webhook request |
 | `jobs` | required | list of jobs |
 
 Per job:
@@ -162,12 +176,17 @@ Per job:
 | `run` | required | string or list of shell commands |
 | `sync` | `"run"` | `"run"` leaves the directory alone, `"checkout"` checks out `branch` in it and fast-forwards it |
 | `clean` | `false` | with `sync: "checkout"`, run `git clean -qxdf` first. Deletes files |
-| `poll` | `60` | seconds between checks, minimum 5 |
+| `mode` | `"poll"` | `"poll"` checks on a timer, `"webhook"` waits for an authenticated webhook |
+| `poll` | `60` | poll mode only: seconds between checks, minimum 5 |
 | `timeout` | `1800` | seconds a run may take before its process group is killed |
-| `retry` | `30` | seconds to wait after a failed run |
+| `retry` | `30` | poll mode only: seconds to wait after a failed run |
 | `max_attempts` | `5` | failed attempts per commit before giving up |
 | `keep_run_logs` | from config | override the run-log retention for this job |
 | `keep_event_logs` | from config | override the event retention for this job |
+
+A config with any `mode: webhook` job must set a non-empty top-level
+`webhook_secret`; startup refuses it otherwise. `poll` and `retry` may not be set
+on a webhook job, because it has no timer to use them.
 
 Unknown keys are an error, so a typo cannot silently do nothing.
 
@@ -179,10 +198,13 @@ guessed at.
 ## Run
 
     hooksd --config /etc/hooksd/jobs.yaml --check     # validate, print the plan
-    hooksd --config /etc/hooksd/jobs.yaml --once      # one pass, then exit
-    hooksd --config /etc/hooksd/jobs.yaml             # poll forever
-    hooksd --config /etc/hooksd/jobs.yaml serve       # also accept webhook hints
+    hooksd --config /etc/hooksd/jobs.yaml --once      # one pass over poll jobs, then exit
+    hooksd --config /etc/hooksd/jobs.yaml             # poll poll-mode jobs forever
+    hooksd --config /etc/hooksd/jobs.yaml serve       # run all jobs, accept webhooks
     hooksd --config /etc/hooksd/jobs.yaml serve 0.0.0.0:8931 --foreground
+
+A config with a webhook-mode job needs `serve`; plain `watch` refuses it because
+no listener would ever trigger that job. `--once` skips webhook jobs.
 
 `--foreground` also echoes events to stderr, one CSV line each. Without it they
 go only to the JSONL file, which is what you want under systemd.
@@ -237,13 +259,25 @@ rounded to two decimals at the point they are measured, so the two never disagre
 
 ## Webhooks
 
-With `serve`, a request to `http://host:port/hook/<id>` makes that job check its
-remote immediately instead of waiting for the next poll.
+Webhook-mode jobs are not polled and get no polling thread. With `serve`, a request
+to `http://host:port/hook/<id>` wakes that job to check its remote. Poll-mode jobs
+reject webhooks.
 
-The body is ignored and the request is not authenticated, on purpose. The commit
-comparison stays the only thing that decides whether commands run, so a forged
-request can do no more than make the daemon ask git once. Keep the port on
-loopback, or behind a proxy, if others can reach it.
+Every webhook request must carry the configured `webhook_secret`, either as
+`X-Webhook-Secret: <secret>` or `Authorization: Bearer <secret>`, and must use
+`Content-Type: application/json` (optional parameters such as `charset` are
+allowed). A missing or wrong secret answers `401 Unauthorized`; any other content
+type answers `415 Unsupported Media Type`; an unknown id or a poll-mode job answers
+`404 Not Found`; a known webhook job answers `202 Accepted`.
+
+    curl -X POST http://127.0.0.1:8931/hook/docs \
+      -H 'Content-Type: application/json' \
+      -H 'X-Webhook-Secret: replace-with-a-long-random-secret' \
+      -d '{"ref":"refs/heads/release"}'
+
+The body is still ignored after authentication. The commit comparison stays the
+only thing that decides whether commands run, so even an authenticated request can
+do no more than make the daemon ask git once.
 
 ## Behaviour worth knowing
 
@@ -256,7 +290,10 @@ loopback, or behind a proxy, if others can reach it.
   successful exit takes background children down with it. A daemon killed with
   -9 leaves a `running/` record behind, and the next start kills that group
   before doing anything else.
-- A job that has given up still polls, so a new commit starts it again.
+- A poll job that has given up still polls, so a new commit starts it again. A
+  webhook job that has given up runs again when the next webhook names a new tip.
+- A job uses exactly one mode. Poll jobs have polling threads and no webhook entry;
+  webhook jobs wait for webhooks and are never probed on a timer.
 - Two jobs may not share a directory.
 - `clean` may not be combined with a `state_dir` or `log_dir` inside that job's
   directory, and is refused at startup rather than at the first run.

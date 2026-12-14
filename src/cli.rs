@@ -4,13 +4,13 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
-    // Poll forever.
+    // Run poll-mode jobs forever.
     Watch,
-    // Poll once, run what is new, exit. For systemd timers and cron.
+    // Cycle poll-mode jobs once, run what is new, exit. For timers and cron.
     Once,
     // Validate the config and exit without touching anything.
     Check,
-    // Poll forever and accept webhook hints on this address.
+    // Run all jobs forever and accept webhooks for webhook-mode jobs here.
     Serve(String),
 }
 
@@ -30,9 +30,9 @@ usage: hooksd --config <file> [--check | --once | watch | serve [addr]]
 
   --config <file>   job definitions (required)
   --check           validate the config, then exit
-  --once            poll every job once, run what changed, then exit
-  watch             poll forever (default)
-  serve [addr]      poll forever and accept webhook hints, default 127.0.0.1:8931
+  --once            cycle poll-mode jobs once, run what changed, then exit
+  watch             poll poll-mode jobs forever (default)
+  serve [addr]      run all jobs and accept webhooks for webhook jobs, default 127.0.0.1:8931
   --foreground      keep logs on stderr instead of the state directory
   -h, --help        show this text
   -V, --version     show the version

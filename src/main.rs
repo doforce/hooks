@@ -1,5 +1,5 @@
 // hooksd: watch remote git branches, run commands when one moves.
-// No third-party crates. See DESIGN.md.
+// No third-party crates. See AGENTS.md.
 
 mod checkout;
 mod cli;

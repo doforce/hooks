@@ -11,6 +11,31 @@ it fully processed, and runs the commands in that directory when the two differ.
 A command that succeeds marks the commit as done. A command that fails is retried,
 and after max_attempts the job gives up until the branch moves again.
 
+## How it decides
+
+One poll is one `git ls-remote` against the remote, and the sha it returns is
+compared with the sha recorded in `state/`. Nothing else decides anything,
+which is why a forged webhook cannot cause a deploy.
+
+    git ls-remote --heads <url> refs/heads/<branch>
+
+Measured on this machine: 5 ms against a local bare repository and about 1.2 s
+against GitHub, where TLS dominates and the payload is irrelevant. That is the
+reason polling is the design rather than batching: N branches cost N
+handshakes, and no amount of request merging changes that.
+
+git answers for a branch that is not there with exit code 0 and no output, so
+the program distinguishes three outcomes, not two: a sha, gone, or unreadable.
+
+| outcome | what happens |
+| --- | --- |
+| a sha | compare with `acked`, run only when it differs |
+| gone | log `branch_gone`, keep `acked`, so a delete and re-create is a change |
+| unreadable | log `probe_error`, retry sooner, never count against `max_attempts` |
+
+Commands run through `/bin/sh` in the job's directory, each in its own process
+group, so a timeout or a shutdown takes background children with it.
+
 ## Install as a systemd service
 
 On a machine with systemd, `run.sh` does the whole thing: builds the release

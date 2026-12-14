@@ -1,111 +1,117 @@
 # AGENTS.md
 
 Notes for anyone changing this repository, agent or human. The user-facing
-manual is README.md; this file holds what you need before editing, and the
-reasons behind decisions that look arbitrary from the code.
+manual is README.md. This file records behaviour the program must keep and
+constraints that are easy to break by accident. It names no files: the layout is
+a free choice, the behaviour is not.
 
-## Shape of the program
+## What it must do
 
-One binary, std only. `[dependencies]` in Cargo.toml is empty on purpose and staying
-empty is a constraint, not a coincidence.
+Watch a set of remote git branches. For each one, notice when its tip commit
+changes and run the configured commands in the configured directory.
 
-| module | what lives there |
-| --- | --- |
-| `value.rs` | the neutral value tree both syntax layers produce |
-| `json.rs`, `yaml.rs` | syntax only: text in, `Value` out, errors carry line numbers |
-| `config.rs` | the only place that knows the config's shape; produces typed `Config` |
-| `probe.rs` | asks git for a branch tip via `ls-remote` |
-| `exec.rs` | runs commands in a process group, enforces timeouts, reaps strays |
-| `state.rs`, `events.rs`, `rotation.rs` | what has been done, what happened, what to forget |
-| `checkout.rs` | fast-forwards a working directory to a sha |
-| `daemon.rs` | one cycle per job: probe, decide, run, record |
-| `main.rs` | wiring, loops, signals, startup validation |
-| `testutil.rs` | scratch directories for tests |
+- One job per branch. A job never runs beside itself; different jobs never wait
+  on each other.
+- A tip that was fully processed is recorded, and seeing it again does nothing.
+- A change is processed only when the recorded commit differs from the remote.
+  Nothing else, a webhook included, decides that.
 
-Data flows one way: text to `Value` to typed structs. Config parsing happens
-once, at the boundary, so nothing below `config.rs` reads a `Value` in order to
-make a decision. `Value` itself is the shared wire model: `state.rs` and
-`events.rs` build one when writing JSON, which is intended, since that is how
-both syntax layers and all the machine-written files stay on one vocabulary.
-Only `json.rs` and `yaml.rs` parse text.
+## Invariants
 
-## Commands
+Each of these carries a failure mode, which is why it is written down.
 
-    cargo test                                    # 132 tests, real git and real processes
-    HOOKSD_TEST_DIR=/root/build/scratch cargo test  # when /tmp is a small tmpfs
-    cargo clippy                                  # kept at zero warnings
-    ./run.sh                                      # build, install, enable, start the service
+**Only a successful run advances the recorded commit.** Failures and timeouts
+raise an attempt count; a new tip resets it. After the configured number of
+attempts the job stops trying until the tip moves, and says so in the event log.
+Advancing on failure would record work as done that never ran.
 
-`examples/jobs.yaml` is loaded by a test, so it has to stay valid: keep it
-loadable, and keep its first job's `dir` at `/srv/site`, which the path test
-asserts.
+**A missing branch is neither an error nor a change.** The remote answers for a
+deleted branch with success and no output, which a careless reading takes for
+success. It must be recorded as gone, keep the last processed commit, and never
+advance. Reading it as success silently stops watching the branch; reading it as
+failure spends the attempt budget on nothing.
 
-## Decisions that look arbitrary from the code
+**An unreadable remote never consumes the attempt budget.** Network and auth
+failures are not the job's fault and must not weigh the same as a command that
+exits non-zero.
 
-**git by subprocess, not a protocol implementation.** `probe.rs` shells out to
-`git ls-remote` because that inherits the machine's ssh agent, credentials and
-proxy settings for free. Writing the protocol would mean reimplementing auth.
+**A run that cannot start is distinct from a remote that cannot be read.** Both
+are failures, but a reader sent to the wrong place wastes the diagnosis.
 
-**Empty output and exit 0 means the branch is gone.** git reports a missing
-branch that way, so `Probe` has three cases, not two. Treating it as success
-would silently stop watching a deleted branch.
+**Every run gets its own process group.** A timeout, a shutdown, or a plain
+successful exit has to take background children with it. A child that outlives
+its run leaves two of them running the same deployment next time.
 
-**Only exit code 0 advances `acked`.** Failures and timeouts raise `attempts`;
-a new tip resets the counter. Network errors advance nothing, because a flaky
-remote is not the job's fault.
+**Waiting has to be interruptible.** A shutdown must be noticed while a job is
+sleeping through a long poll, not after it finishes. Slicing the wait is the
+only reason shutdown can take milliseconds when a poll interval is minutes.
 
-**One state file per job, `state/<job>.json`.** This removes concurrent writes to
-a shared file structurally instead of with a lock.
+**A zombie is dead.** A process that has already exited cannot be killed, and
+treating it as alive turns a fast shutdown into a slow one.
 
-**The webhook is an unauthenticated hint.** The body is ignored and no signature
-is checked. Safety comes from the sha comparison deciding whether anything
-runs, so a forged request can only make the daemon ask git once.
+**Paths are absolute before they are compared or executed.** Commands run in the
+job's directory, so a path that resolves correctly at startup can point
+somewhere else at run time. Two paths are compared for overlap only after
+symlinks are resolved, or the overlap is missed.
 
-**Checkout uses a detached HEAD.** Moving `refs/heads/` would move the user's
-branches around underneath them.
+**The webhook is an unauthenticated hint.** Its body is meaningless and no
+signature is checked. Safety comes from the commit comparison being the only
+thing that authorises work, so a forged request can do no more than make the
+program ask git once. Keep it that way: authenticating the hint would not make
+it authoritative, and making it authoritative would put a second decision in
+front of the only one that should exist.
 
-**Zombies count as dead.** `group_alive` parses `/proc/<pid>/stat` and skips state
-`Z`. Treating them as alive made shutdown take 5 seconds instead of 0.1.
+**Updating a working directory must not move the user's branches.** Bringing a
+directory to a commit without touching branch refs keeps the checked-out state
+disposable.
 
-**The unit omits `ProtectSystem=strict`.** It would make everything outside a
-fixed list read-only, and the unit cannot know which directories the config
-names, so checkouts and builds would fail looking like bad commands.
+**Cleanup must not reach the program's own files.** Cleaning a working directory
+deletes every untracked file, ignored ones included, while the program keeps
+state, logs, and the script it is about to run in directories it also knows how
+to delete. A configuration that puts those inside a cleaned directory is refused
+before anything runs, rather than discovered as a job that wedges after one
+cycle.
 
-**`clean` plus an inside `state_dir` is refused at startup.** `git clean -qxdf`
-deletes the run script the runner just wrote, so the job wedges after one
-cycle. `check_clean_scope` resolves symlinks and compares before anything runs.
+**Nothing in the configuration is silently ignored.** An unknown key is an
+error, because a typo that quietly does nothing is worse than a startup failure.
 
-**Dependencies on the machine:** `git`, `/bin/sh`, and for `run.sh`, cargo and
-systemd.
+**No third-party crates.** Everything uses the standard library and shells out
+to git and the shell. That is a constraint on the solution rather than a taste:
+the point of this program is being auditable and deployable without a dependency
+review.
 
-## Traps that have bitten
+**A service definition must not be narrower than the configuration.** Anything
+that makes the filesystem read-only outside a fixed list will break checkouts
+and builds in directories the definition cannot know about, and the failure will
+read as a bad command rather than a bad sandbox.
 
-Each of these was found by running the binary, not by reading it. They are the
-first places to look when something behaves strangely.
+## Requirements on the machine
 
-1. **Relative paths break script lookup.** Commands run with the job's `dir` as
-   cwd, so a relative script path resolves against the wrong directory. Paths
-   are made absolute at the config boundary.
-2. **A run that cannot start is not a probe error.** `Action::RunFailed` exists
-   because the two send a reader looking in different places.
-3. **A long poll ignores the stop flag** unless the wait is sliced. Job waits
-   use `SLEEP_SLICE` for this reason; a 600 second poll otherwise hung shutdown
-   for 190 seconds.
-4. **`prev` must be read before it is overwritten.** It records the commit being
-   replaced, not the new one.
-5. **Resolve paths before comparing them.** Symlinks make a naive prefix check
-   miss an overlap.
+git and /bin/sh at run time. Installing as a service additionally needs cargo and
+systemd. Nothing else, and adding a requirement is a decision worth arguing.
 
-Four storage-worthy bugs also came from running: an inverted `--foreground` flag,
-`prev` logging the new sha, a 600 second poll ignoring SIGTERM, and the
-retention off-by-one where `keep 2` deleted three days instead of keeping two.
+## Decisions that look arbitrary and are load-bearing
+
+**git is a subprocess, not a reimplementation.** Asking git for a branch tip
+inherits the machine's ssh agent, credentials and proxy settings. Speaking the
+protocol would mean reimplementing authentication, which is the part that would
+then be subtly and silently wrong.
+
+**One state file per job.** This removes concurrent writes to a shared file
+structurally, rather than relying on a lock that can be got wrong.
+
+**Configuration is human-edited; everything the program writes is machine-read.**
+Configuration is YAML. State, events and run records are one JSON object per
+line, so they can be appended to and grepped. Both are described by one shared
+value model, so there is one set of vocabulary rather than two.
+
+**The shipped example configuration must stay loadable.** It documents the
+format and is checked by the suite.
 
 ## Conventions
 
-- Tests are named as sentences (`a_deleted_branch_is_reported_and_keeps_the_acknowledged_commit`)
-  and assert behaviour, not implementation.
-- A test that needs a filesystem goes through `testutil::scratch`.
-- Comments explain why a decision was made, not what the line does.
+- `cargo test` and `cargo clippy` are expected to pass clean, with no warnings.
+- Tests are named as sentences and assert behaviour, not implementation.
+- A test that needs a filesystem uses scratch space it owns and removes.
+- A comment explains why a decision was made, not what the line does.
 - Commits are `type(scope): subject`, with the reasoning in the body.
-- README.md is written in English for readers of the program; this file is
-  English too, for consistency with the code.

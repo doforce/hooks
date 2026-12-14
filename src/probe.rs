@@ -122,11 +122,7 @@ mod tests {
 
     #[test]
     fn ignores_other_branches() {
-        let output = format!(
-            "{}\trefs/heads/develop\n{}\trefs/heads/main\n",
-            "a".repeat(40),
-            SHA
-        );
+        let output = format!("{}\trefs/heads/develop\n{}\trefs/heads/main\n", "a".repeat(40), SHA);
         assert_eq!(parse_heads(&output, "refs/heads/main"), Probe::Sha(SHA.to_string()));
     }
 
@@ -169,7 +165,8 @@ mod tests {
 
     #[test]
     fn a_missing_repository_is_an_error_not_gone() {
-        let probe = branch_within("/nonexistent/path/repo.git", "refs/heads/main", Duration::from_secs(10));
+        let probe =
+            branch_within("/nonexistent/path/repo.git", "refs/heads/main", Duration::from_secs(10));
         match probe {
             Probe::Err(message) => assert!(!message.is_empty()),
             other => panic!("expected an error, got {:?}", other),
@@ -179,14 +176,16 @@ mod tests {
     #[test]
     fn a_real_repository_reports_gone_for_an_unknown_branch() {
         let repo = make_repo("probe-gone");
-        let probe = branch_within(repo.to_str().expect("utf8"), "refs/heads/nope", Duration::from_secs(20));
+        let probe =
+            branch_within(repo.to_str().expect("utf8"), "refs/heads/nope", Duration::from_secs(20));
         assert_eq!(probe, Probe::Gone);
     }
 
     #[test]
     fn a_real_repository_reports_the_commit() {
         let repo = make_repo("probe-sha");
-        let probe = branch_within(repo.to_str().expect("utf8"), "refs/heads/main", Duration::from_secs(20));
+        let probe =
+            branch_within(repo.to_str().expect("utf8"), "refs/heads/main", Duration::from_secs(20));
         match probe {
             Probe::Sha(sha) => assert_eq!(sha.len(), 40),
             other => panic!("expected a sha, got {:?}", other),
@@ -210,11 +209,8 @@ mod tests {
     }
 
     fn run(dir: &std::path::Path, argv: &[&str]) {
-        let status = Command::new(argv[0])
-            .args(&argv[1..])
-            .current_dir(dir)
-            .status()
-            .expect("spawn");
+        let status =
+            Command::new(argv[0]).args(&argv[1..]).current_dir(dir).status().expect("spawn");
         assert!(status.success(), "{:?} failed", argv);
     }
 }

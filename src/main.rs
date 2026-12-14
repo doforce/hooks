@@ -69,16 +69,14 @@ fn run(options: cli::Cli) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let secret = match config::webhook_secret_for(
-        &config.jobs,
-        std::env::var(config::SECRET_ENV).ok(),
-    ) {
-        Ok(secret) => secret,
-        Err(message) => {
-            eprintln!("hooksd: {}", message);
-            return ExitCode::from(2);
-        }
-    };
+    let secret =
+        match config::webhook_secret_for(&config.jobs, std::env::var(config::SECRET_ENV).ok()) {
+            Ok(secret) => secret,
+            Err(message) => {
+                eprintln!("hooksd: {}", message);
+                return ExitCode::from(2);
+            }
+        };
 
     if options.mode == cli::Mode::Check {
         report(&config);
@@ -409,11 +407,9 @@ fn report(config: &config::Config) {
             config::Sync::Checkout { clean: false } => "checkout",
         };
         let trigger = match job.mode {
-            config::Mode::Poll => format!(
-                "mode poll, poll {}s, retry {}s",
-                job.poll.as_secs(),
-                job.retry.as_secs()
-            ),
+            config::Mode::Poll => {
+                format!("mode poll, poll {}s, retry {}s", job.poll.as_secs(), job.retry.as_secs())
+            }
             config::Mode::Webhook => "mode webhook".to_string(),
         };
         println!(

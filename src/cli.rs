@@ -124,10 +124,7 @@ mod tests {
         assert_eq!(cli(&["--config", "j", "--check"]).mode, Mode::Check);
         assert_eq!(cli(&["--config", "j", "--once"]).mode, Mode::Once);
         assert_eq!(cli(&["--config", "j", "watch"]).mode, Mode::Watch);
-        assert_eq!(
-            cli(&["--config", "j", "serve"]).mode,
-            Mode::Serve(DEFAULT_ADDR.to_string())
-        );
+        assert_eq!(cli(&["--config", "j", "serve"]).mode, Mode::Serve(DEFAULT_ADDR.to_string()));
         assert_eq!(
             cli(&["--config", "j", "serve", "0.0.0.0:9000"]).mode,
             Mode::Serve("0.0.0.0:9000".to_string())

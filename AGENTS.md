@@ -166,6 +166,7 @@ the real statement and the rule is its explanation.
 | Retention keeps N days as today plus N-1 | check/day-arithmetic.sh, plus the tests it guards |
 | A script finds the repository root from git, not by counting /.. | check/script-root.sh |
 | Code changes bump the package version in the same change | check/version-bump.sh |
+| Code is rustfmt-formatted and clippy-clean before it lands | check.sh, .githooks/pre-commit |
 | Tests, clippy and the rules above all pass | check.sh, and CI runs check.sh verbatim |
 
 Run everything with:

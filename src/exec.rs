@@ -7,18 +7,17 @@
 
 use crate::config::Job;
 use crate::json;
-use crate::value::Value;
 use crate::state::{now, write_atomic};
+use crate::value::Value;
+use crate::wake::Stop;
 use std::fs;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use crate::wake::Stop;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-
 
 // How long a group gets to exit after SIGTERM before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(5);
@@ -362,7 +361,11 @@ mod tests {
         let job = job("stops", &base, &["echo before", "sh -c 'exit 7'", "echo after"], 30);
         let r = runner(&base);
         let report = r.run(&job, &"c".repeat(40), &base.join("logs")).expect("run");
-        assert!(matches!(report.outcome, Outcome::Failed { code: Some(7), .. }), "{:?}", report.outcome);
+        assert!(
+            matches!(report.outcome, Outcome::Failed { code: Some(7), .. }),
+            "{:?}",
+            report.outcome
+        );
         let text = fs::read_to_string(&report.log).expect("log");
         assert!(text.contains("before"));
         assert!(!text.contains("after"), "should not reach later commands: {}", text);
@@ -425,7 +428,8 @@ mod tests {
         let pgid = child.id() as i32;
         write_atomic(
             &r.record_path("ghost"),
-            format!("{{\"job\":\"ghost\",\"sha\":\"x\",\"pgid\":{},\"started\":0}}\n", pgid).as_bytes(),
+            format!("{{\"job\":\"ghost\",\"sha\":\"x\",\"pgid\":{},\"started\":0}}\n", pgid)
+                .as_bytes(),
         )
         .expect("record");
         r.reap_stale();

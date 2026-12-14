@@ -250,17 +250,16 @@ fn local_offset(unix_seconds: u64) -> i64 {
         fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
     }
     let time = unix_seconds as i64;
-    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0 };
+    let mut tm =
+        Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0 };
     // A null return means the library could not convert it; UTC is the fallback,
     // because a plainly labelled UTC time beats a guess.
     if unsafe { localtime_r(&time, &mut tm) }.is_null() {
         return 0;
     }
     let days = days_from_civil(tm.year as i64 + 1900, tm.mon as u32 + 1, tm.mday as u32);
-    let local = days * SECONDS_PER_DAY as i64
-        + tm.hour as i64 * 3600
-        + tm.min as i64 * 60
-        + tm.sec as i64;
+    let local =
+        days * SECONDS_PER_DAY as i64 + tm.hour as i64 * 3600 + tm.min as i64 * 60 + tm.sec as i64;
     local - time
 }
 

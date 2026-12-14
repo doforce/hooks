@@ -371,6 +371,21 @@ recorded commit logs `unchanged` and runs nothing.
 - With `sync: "checkout"`, a non-empty directory that is not a git repository
   is refused rather than overwritten.
 
+## Formatting and pre-commit
+
+    git config core.hooksPath .githooks
+
+That one-time setting turns on `.githooks/pre-commit`, which formats staged
+`.rs` files with `rustfmt` and re-stages them, then runs the same clippy
+invocation `check.sh` does and refuses the commit on any warning. A file that
+also has unstaged edits is left alone rather than half-committed, and the hook
+says which. `HOOKSD_SKIP_HOOKS=1` skips it for one commit.
+
+The formatting opinion lives in `rustfmt.toml`, so `cargo fmt --check` in
+`check.sh` and the hook agree. `use_small_heuristics = "Max"` is the one
+choice beyond the defaults: a struct literal or call that fits on a line stays
+on a line, which keeps formatting-only diffs small.
+
 ## Tests
 
     cargo test

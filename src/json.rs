@@ -238,9 +238,7 @@ impl<'a> Parser<'a> {
             }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.at]).expect("ascii");
-        text.parse::<f64>()
-            .map(Value::Num)
-            .map_err(|_| format!("{:?} is not a number", text))
+        text.parse::<f64>().map(Value::Num).map_err(|_| format!("{:?} is not a number", text))
     }
 }
 

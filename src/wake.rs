@@ -136,10 +136,8 @@ impl Stop {
             if now >= deadline {
                 break;
             }
-            let (guard, _) = self
-                .changed
-                .wait_timeout(inner, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
+            let (guard, _) =
+                self.changed.wait_timeout(inner, deadline - now).unwrap_or_else(|e| e.into_inner());
             inner = guard;
         }
         (inner.stopped, inner.epoch)
@@ -205,10 +203,8 @@ pub fn wait_any(fds: &[i32]) -> io::Result<usize> {
     }
     const POLLIN: i16 = 1;
 
-    let mut watched: Vec<PollFd> = fds
-        .iter()
-        .map(|fd| PollFd { fd: *fd, events: POLLIN, revents: 0 })
-        .collect();
+    let mut watched: Vec<PollFd> =
+        fds.iter().map(|fd| PollFd { fd: *fd, events: POLLIN, revents: 0 }).collect();
     loop {
         let ready = unsafe { poll(watched.as_mut_ptr(), watched.len() as u64, -1) };
         if ready < 0 {
@@ -296,10 +292,8 @@ mod tests {
         let flag_for_thread = flag.clone();
         let stop_for_thread = stop.clone();
         let waiter = thread::spawn(move || {
-            let (stopped, epoch) = stop_for_thread.wait_change(
-                seen,
-                Instant::now() + Duration::from_secs(10),
-            );
+            let (stopped, epoch) =
+                stop_for_thread.wait_change(seen, Instant::now() + Duration::from_secs(10));
             if flag_for_thread.load(Ordering::SeqCst) == 1 {
                 return (stopped, epoch);
             }
@@ -358,10 +352,7 @@ mod tests {
         let at = Instant::now();
         stop.stop();
         listener.join().expect("join");
-        assert!(
-            at.elapsed() < Duration::from_secs(1),
-            "a stop must interrupt a blocked poll"
-        );
+        assert!(at.elapsed() < Duration::from_secs(1), "a stop must interrupt a blocked poll");
         assert!(stop.stopped());
     }
 

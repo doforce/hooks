@@ -15,6 +15,13 @@ for rule in "$here"/check/*.sh; do
 	"$rule"
 done
 
+printf '== format\n'
+if ! out=$(cargo fmt --manifest-path "$here/Cargo.toml" --check 2>&1); then
+	printf '%s\n' "$out" >&2
+	printf 'cargo fmt --check failed; run cargo fmt and commit the result\n' >&2
+	exit 1
+fi
+
 printf '== tests\n'
 cargo test --manifest-path "$here/Cargo.toml" --quiet
 

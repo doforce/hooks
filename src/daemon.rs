@@ -6,11 +6,11 @@
 use crate::config::{Config, Job, Sync};
 use crate::events::EventLog;
 use crate::exec::{Outcome, Runner};
-use crate::value::Value;
 use crate::probe::{self, Probe};
 use crate::state::{now, JobState, Store};
-use std::path::PathBuf;
+use crate::value::Value;
 use crate::wake::Stop;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,14 +62,7 @@ impl Engine {
         let events = EventLog::new(&config.log_dir.join("events"));
         events.ensure()?;
         let runner = Runner::new(&config.state_dir, stop.clone())?;
-        Ok(Engine {
-            store,
-            runner,
-            events,
-            log_dir: config.log_dir.clone(),
-            verbose,
-            stop,
-        })
+        Ok(Engine { store, runner, events, log_dir: config.log_dir.clone(), verbose, stop })
     }
 
     #[cfg(test)]
@@ -238,13 +231,16 @@ impl Engine {
                 state.attempts += 1;
                 let given_up = state.attempts >= job.max_attempts;
                 let _ = self.store.save(&job.id, &state);
-                let event = if matches!(other, Outcome::TimedOut { .. }) { "timeout" } else { "failure" };
+                let event =
+                    if matches!(other, Outcome::TimedOut { .. }) { "timeout" } else { "failure" };
                 let code = match other {
                     Outcome::Failed { code, .. } => *code,
                     _ => None,
                 };
                 let duration = match other {
-                    Outcome::Failed { duration, .. } | Outcome::TimedOut { duration } => Some(*duration),
+                    Outcome::Failed { duration, .. } | Outcome::TimedOut { duration } => {
+                        Some(*duration)
+                    }
                     _ => None,
                 };
                 let mut record = Event::new(event)
@@ -569,9 +565,7 @@ mod tests {
         }
 
         fn run_count(&self) -> usize {
-            fs::read_to_string(&self.marker)
-                .map(|t| t.lines().count())
-                .unwrap_or(0)
+            fs::read_to_string(&self.marker).map(|t| t.lines().count()).unwrap_or(0)
         }
 
         fn events(&self) -> Vec<Value> {
@@ -648,10 +642,7 @@ mod tests {
         let engine = fixture.engine();
         let mut job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
         job.mode = crate::config::Mode::Webhook;
-        assert!(matches!(
-            engine.cycle(&job).action,
-            Action::Ran(Outcome::Success { .. })
-        ));
+        assert!(matches!(engine.cycle(&job).action, Action::Ran(Outcome::Success { .. })));
         let cycle = engine.cycle(&job);
         assert_eq!(cycle.action, Action::Unchanged);
         assert_eq!(fixture.run_count(), 1, "commands must not run twice");
@@ -679,11 +670,7 @@ mod tests {
 
         let cycle = engine.cycle(&job);
         assert_eq!(cycle.action, Action::Skipped);
-        assert_eq!(
-            fixture.run_count(),
-            0,
-            "a directory already at the tip must not run commands"
-        );
+        assert_eq!(fixture.run_count(), 0, "a directory already at the tip must not run commands");
         assert!(fixture.event_names().contains(&"unchanged".to_string()));
         let state = Store::new(&fixture.base.join("state")).load("t");
         assert_eq!(state.acked, None, "skipping must not record work as done");
@@ -695,10 +682,7 @@ mod tests {
         let engine = fixture.engine();
         let deploy = fixture.base.join("deploy");
         fs::create_dir_all(&deploy).expect("deploy dir");
-        let mut job = fixture.job(
-            &[&format!("echo run >> {}; exit 9", path(&fixture.marker))],
-            3,
-        );
+        let mut job = fixture.job(&[&format!("echo run >> {}; exit 9", path(&fixture.marker))], 3);
         job.dir = deploy;
         job.sync = Sync::Checkout { clean: false };
         let first = engine.cycle(&job);
@@ -714,10 +698,7 @@ mod tests {
             second.action
         );
         assert_eq!(fixture.run_count(), 2);
-        assert_eq!(
-            Store::new(&fixture.base.join("state")).load("t").attempts,
-            2
-        );
+        assert_eq!(Store::new(&fixture.base.join("state")).load("t").attempts, 2);
     }
 
     #[test]
@@ -757,7 +738,11 @@ mod tests {
         let engine = fixture.engine();
         let job = fixture.job(&["exit 9"], 3);
         let first = engine.cycle(&job);
-        assert!(matches!(first.action, Action::Ran(Outcome::Failed { code: Some(9), .. })), "{:?}", first.action);
+        assert!(
+            matches!(first.action, Action::Ran(Outcome::Failed { code: Some(9), .. })),
+            "{:?}",
+            first.action
+        );
         assert_eq!(first.next_wait, Duration::from_secs(1), "failures wait for retry");
 
         let state = Store::new(&fixture.base.join("state")).load("t");
@@ -783,7 +768,11 @@ mod tests {
         // Further cycles must not run the commands again.
         let cycle = engine.cycle(&job);
         assert_eq!(cycle.action, Action::GaveUp);
-        assert_eq!(fixture.event_names().iter().filter(|e| *e == "gave_up").count(), 1, "only once");
+        assert_eq!(
+            fixture.event_names().iter().filter(|e| *e == "gave_up").count(),
+            1,
+            "only once"
+        );
     }
 
     #[test]
@@ -793,10 +782,7 @@ mod tests {
         let job = fixture.job(&["exit 9"], 2);
         engine.cycle(&job);
         engine.cycle(&job);
-        assert_eq!(
-            Store::new(&fixture.base.join("state")).load("t").attempts,
-            2
-        );
+        assert_eq!(Store::new(&fixture.base.join("state")).load("t").attempts, 2);
 
         fixture.commit("fixed");
         fixture.push();
@@ -894,7 +880,9 @@ mod tests {
         );
         // The run log name embeds the commit, which is a path and not a field. What
         // must not appear is a cell holding the commit itself.
-        for sha in ["ed591aae28154b572c66fb15af6e2ae9a81e0bf7", "c442f749dee7125150778b20cc0225a75a3bd328"] {
+        for sha in
+            ["ed591aae28154b572c66fb15af6e2ae9a81e0bf7", "c442f749dee7125150778b20cc0225a75a3bd328"]
+        {
             assert!(!cells.contains(&format!("\"{}\"", sha).as_str()), "no commit cell: {}", line);
         }
     }
@@ -949,7 +937,11 @@ mod tests {
         let mut job = fixture.job(&["sleep 900"], 3);
         job.timeout = Duration::from_secs(1);
         let cycle = engine.cycle(&job);
-        assert!(matches!(cycle.action, Action::Ran(Outcome::TimedOut { .. })), "{:?}", cycle.action);
+        assert!(
+            matches!(cycle.action, Action::Ran(Outcome::TimedOut { .. })),
+            "{:?}",
+            cycle.action
+        );
         assert!(fixture.event_names().contains(&"timeout".to_string()));
     }
 
@@ -1062,11 +1054,7 @@ mod tests {
         let stopped_at = Instant::now();
         stop.stop();
         handle.join().expect("join");
-        assert!(
-            stopped_at.elapsed() < Duration::from_secs(1),
-            "took {:?}",
-            stopped_at.elapsed()
-        );
+        assert!(stopped_at.elapsed() < Duration::from_secs(1), "took {:?}", stopped_at.elapsed());
         assert_eq!(fixture.run_count(), 0);
     }
 

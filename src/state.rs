@@ -243,7 +243,8 @@ mod tests {
 
     #[test]
     fn a_new_tip_resets_the_attempt_count() {
-        let mut state = JobState { attempts: 4, failed_sha: Some("old".to_string()), ..Default::default() };
+        let mut state =
+            JobState { attempts: 4, failed_sha: Some("old".to_string()), ..Default::default() };
         state.note_tip("old");
         assert_eq!(state.attempts, 4, "same tip keeps the count");
         state.note_tip("new");

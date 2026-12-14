@@ -42,10 +42,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
     let mut parser = Parser { lines, at: 0, depth: 0 };
     let value = parser.block(lines_indent(&parser.lines))?;
     if parser.at < parser.lines.len() {
-        return Err(format!(
-            "line {}: unexpected indentation",
-            parser.lines[parser.at].number
-        ));
+        return Err(format!("line {}: unexpected indentation", parser.lines[parser.at].number));
     }
     Ok(value)
 }
@@ -133,11 +130,8 @@ impl Parser {
             if let Some((key, value_text)) = split_key(&rest) {
                 let child_indent = indent + 2;
                 // Rewrite the line as the map's first entry, then read the block.
-                self.lines[self.at] = Line {
-                    indent: child_indent,
-                    text: format!("{}:{}", key, value_text),
-                    number,
-                };
+                self.lines[self.at] =
+                    Line { indent: child_indent, text: format!("{}:{}", key, value_text), number };
                 items.push(self.mapping(child_indent)?);
                 continue;
             }
@@ -174,8 +168,11 @@ impl Parser {
                 } else {
                     Value::Null
                 }
-            } else if value_text == "|" || value_text == ">" || value_text.starts_with("|-")
-                || value_text.starts_with(">-") || value_text.starts_with("|+")
+            } else if value_text == "|"
+                || value_text == ">"
+                || value_text.starts_with("|-")
+                || value_text.starts_with(">-")
+                || value_text.starts_with("|+")
                 || value_text.starts_with(">+")
             {
                 self.block_scalar(indent, &value_text)?
@@ -217,11 +214,7 @@ impl Parser {
             parts.push(text);
             self.at += 1;
         }
-        let mut joined = if literal {
-            parts.join("\n")
-        } else {
-            parts.join(" ")
-        };
+        let mut joined = if literal { parts.join("\n") } else { parts.join(" ") };
         if !strip {
             joined.push('\n');
         }
@@ -329,13 +322,10 @@ fn flow_mapping(text: &str) -> Result<Value, String> {
         if part.is_empty() {
             continue;
         }
-        let (key, value) = split_key(part)
-            .ok_or_else(|| format!("{:?} is not a key: value pair", part))?;
+        let (key, value) =
+            split_key(part).ok_or_else(|| format!("{:?} is not a key: value pair", part))?;
         let value = value.trim();
-        fields.push((
-            unquote(&key),
-            if value.is_empty() { Value::Null } else { scalar(value)? },
-        ));
+        fields.push((unquote(&key), if value.is_empty() { Value::Null } else { scalar(value)? }));
     }
     Ok(Value::Map(fields))
 }
@@ -378,7 +368,11 @@ fn split_flow(text: &str) -> Vec<String> {
 }
 
 fn unquote(text: &str) -> String {
-    unquote_checked(text).unwrap_or_else(|_| Value::Str(text.to_string())).as_str().map(|s| s.to_string()).unwrap_or_else(|| text.to_string())
+    unquote_checked(text)
+        .unwrap_or_else(|_| Value::Str(text.to_string()))
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| text.to_string())
 }
 
 fn unquote_checked(text: &str) -> Result<Value, String> {
@@ -415,7 +409,8 @@ fn unescape_double(inner: &str) -> Result<String, String> {
                 let hex: String = chars.by_ref().take(4).collect();
                 let code = u32::from_str_radix(&hex, 16)
                     .map_err(|_| format!("\\u{} is not a character code", hex))?;
-                let ch = char::from_u32(code).ok_or_else(|| format!("\\u{} is not a character", hex))?;
+                let ch =
+                    char::from_u32(code).ok_or_else(|| format!("\\u{} is not a character", hex))?;
                 out.push(ch);
             }
             Some(other) => return Err(format!("unknown escape \\{}", other)),
@@ -526,12 +521,14 @@ jobs:
 
     #[test]
     fn keeps_comments_out_of_values() {
-        let v = parse_ok("\
+        let v = parse_ok(
+            "\
 # a leading comment
 id: site   # trailing
 url: https://example.com/a#b
 run: \"echo # not a comment\"
-");
+",
+        );
         assert_eq!(v.get("id").and_then(|x| x.as_str()), Some("site"));
         assert_eq!(v.get("url").and_then(|x| x.as_str()), Some("https://example.com/a#b"));
         assert_eq!(v.get("run").and_then(|x| x.as_str()), Some("echo # not a comment"));
@@ -540,10 +537,7 @@ run: \"echo # not a comment\"
     #[test]
     fn reads_block_scalars() {
         let literal = parse_ok("script: |\n  line one\n  line two\n");
-        assert_eq!(
-            literal.get("script").and_then(|x| x.as_str()),
-            Some("line one\nline two\n")
-        );
+        assert_eq!(literal.get("script").and_then(|x| x.as_str()), Some("line one\nline two\n"));
         let folded = parse_ok("script: >\n  one\n  two\n");
         assert_eq!(folded.get("script").and_then(|x| x.as_str()), Some("one two\n"));
         let stripped = parse_ok("script: |-\n  only\n");

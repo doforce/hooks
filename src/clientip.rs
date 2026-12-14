@@ -70,14 +70,8 @@ fn same_prefix(net: u128, other: u128, prefix: u8, bits: u32) -> bool {
 
 pub fn loopback() -> Vec<IpNet> {
     vec![
-        IpNet {
-            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
-            prefix: 8,
-        },
-        IpNet {
-            addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
-            prefix: 128,
-        },
+        IpNet { addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), prefix: 8 },
+        IpNet { addr: IpAddr::V6(Ipv6Addr::LOCALHOST), prefix: 128 },
     ]
 }
 
@@ -201,10 +195,7 @@ mod tests {
     #[test]
     fn a_header_naming_only_trusted_proxies_leaves_the_peer() {
         let trust = loopback();
-        assert_eq!(
-            resolve(ip("127.0.0.1"), &trust, Some("127.0.0.1"), None),
-            ip("127.0.0.1")
-        );
+        assert_eq!(resolve(ip("127.0.0.1"), &trust, Some("127.0.0.1"), None), ip("127.0.0.1"));
     }
 
     #[test]
@@ -227,10 +218,7 @@ mod tests {
     #[test]
     fn malformed_forwarded_entries_are_ignored() {
         let trust = loopback();
-        assert_eq!(
-            forwarded_client("not-an-ip, 203.0.113.5", &trust),
-            Some(ip("203.0.113.5"))
-        );
+        assert_eq!(forwarded_client("not-an-ip, 203.0.113.5", &trust), Some(ip("203.0.113.5")));
         assert_eq!(forwarded_client("", &trust), None);
         assert_eq!(forwarded_client("203.0.113.5:80", &trust), None);
     }

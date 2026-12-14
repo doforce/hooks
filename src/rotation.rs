@@ -40,7 +40,12 @@ impl Rotation {
 
     // Deletes run-log day directories older than keep_days for one job, and the
     // job directory itself once it holds nothing. Returns directories removed.
-    pub fn prune_runs(&self, job_id: &str, keep_days: u32, now_unix: u64) -> std::io::Result<usize> {
+    pub fn prune_runs(
+        &self,
+        job_id: &str,
+        keep_days: u32,
+        now_unix: u64,
+    ) -> std::io::Result<usize> {
         if keep_days == 0 {
             return Ok(0);
         }
@@ -182,10 +187,7 @@ mod tests {
         let parent = path.parent().expect("parent");
         assert!(parent.is_dir(), "the date directory should be created");
         assert!(!path.exists(), "the log file itself is created by the run");
-        assert_eq!(
-            path,
-            dir.join("site").join("2023-11-14").join("221320-aaaaaaaa.log")
-        );
+        assert_eq!(path, dir.join("site").join("2023-11-14").join("221320-aaaaaaaa.log"));
     }
 
     #[test]
@@ -261,11 +263,7 @@ mod tests {
             let when = BASE - offset * DAY;
             let path = rot.run_log_path("a", when, &"f".repeat(40)).expect("path");
             std::fs::write(&path, "x").expect("write");
-            std::fs::write(
-                events.path_for(when),
-                "{\"event\":\"x\"}\n",
-            )
-            .expect("write");
+            std::fs::write(events.path_for(when), "{\"event\":\"x\"}\n").expect("write");
         }
         let summary = rot.prune_all(
             &[JobRetention { id: "a".into(), keep_run_days: 2, keep_event_days: None }],
@@ -277,10 +275,7 @@ mod tests {
         assert_eq!(summary.event_files_removed, 2);
         assert!(!summary.is_empty());
 
-        let left = std::fs::read_dir(dir.join("a"))
-            .expect("read")
-            .flatten()
-            .count();
+        let left = std::fs::read_dir(dir.join("a")).expect("read").flatten().count();
         assert_eq!(left, 2);
     }
 

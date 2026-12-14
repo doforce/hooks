@@ -1,0 +1,9 @@
+# One formatting opinion, shared by cargo fmt, CI and the pre-commit hook.
+#
+# use_small_heuristics = "Max" keeps a struct literal or call that fits on one
+# line on one line, up to max_width. The default splits arguments the moment one
+# of them is a call, which turns a two-field struct into six lines and makes the
+# diff of a formatting-only change larger than the change it wraps. Stable
+# rustfmt options only, so a stable toolchain formats this repository the same
+# way a developer's does.
+use_small_heuristics = "Max"

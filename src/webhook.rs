@@ -141,7 +141,8 @@ fn serve_listener(
                     let trusted = trusted.clone();
                     let log = log.clone();
                     thread::spawn(move || {
-                        let _ = handle(stream, peer, secret, &trusted, on_hint.as_ref(), log.as_ref());
+                        let _ =
+                            handle(stream, peer, secret, &trusted, on_hint.as_ref(), log.as_ref());
                     });
                 }
                 // Reported ready and then refused: a queued connection was reset
@@ -181,13 +182,7 @@ fn handle(
     log: &(dyn Fn(&str) + Send + Sync),
 ) -> std::io::Result<()> {
     if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err() {
-        return respond(
-            stream,
-            LogTarget::none(peer),
-            log,
-            400,
-            "incomplete request\n",
-        );
+        return respond(stream, LogTarget::none(peer), log, 400, "incomplete request\n");
     }
     let mut head = Vec::new();
     let mut buffer = [0u8; 1024];
@@ -235,13 +230,7 @@ fn handle(
     let request = match RequestLine::parse(text.lines().next().unwrap_or("")) {
         Some(request) => request,
         None => {
-            return respond(
-                stream,
-                LogTarget::none(peer),
-                log,
-                400,
-                "bad request line\n",
-            );
+            return respond(stream, LogTarget::none(peer), log, 400, "bad request line\n");
         }
     };
     let target = LogTarget::from_request(&request, &text, peer, trusted);
@@ -302,13 +291,7 @@ fn handle(
     if on_hint(&id) {
         respond(stream, target, log, 202, "checking\n")
     } else {
-        respond(
-            stream,
-            target,
-            log,
-            404,
-            "unknown job or not a webhook job\n",
-        )
+        respond(stream, target, log, 404, "unknown job or not a webhook job\n")
     }
 }
 
@@ -347,9 +330,7 @@ fn shared_secret_ok(head: &str, request: &RequestLine<'_>, secret: &str) -> bool
             }
         }
     }
-    query_secrets(request)
-        .iter()
-        .any(|value| constant_time_eq(value.as_slice(), expected))
+    query_secrets(request).iter().any(|value| constant_time_eq(value.as_slice(), expected))
 }
 
 // Candidate secrets from the URL query. A request may carry several `k`
@@ -446,12 +427,7 @@ struct LogTarget {
 
 impl LogTarget {
     fn none(peer: SocketAddr) -> Self {
-        Self {
-            client: peer.ip(),
-            peer,
-            method: "-".to_string(),
-            path: "-".to_string(),
-        }
+        Self { client: peer.ip(), peer, method: "-".to_string(), path: "-".to_string() }
     }
 
     fn from_head(head: &[u8], peer: SocketAddr, trusted: &[IpNet]) -> Self {
@@ -551,7 +527,10 @@ mod tests {
 
     const SECRET: &str = "s3cret-token";
 
-    fn start_server(secret: &str, hint: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> (u16, Arc<Stop>, thread::JoinHandle<std::io::Result<()>>) {
+    fn start_server(
+        secret: &str,
+        hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) -> (u16, Arc<Stop>, thread::JoinHandle<std::io::Result<()>>) {
         let log: Logger = Arc::new(|_: &str| {});
         start_server_with_log(secret, hint, log)
     }
@@ -733,7 +712,10 @@ mod tests {
 
         stop.stop();
         server.join().expect("join").expect("serve");
-        assert_eq!(seen.lock().expect("lock").as_slice(), &["site".to_string(), "nope".to_string()]);
+        assert_eq!(
+            seen.lock().expect("lock").as_slice(),
+            &["site".to_string(), "nope".to_string()]
+        );
     }
 
     #[test]
@@ -784,10 +766,7 @@ mod tests {
 
         let missing = send(
             port,
-            &format!(
-                "POST /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n",
-                SECRET
-            ),
+            &format!("POST /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n", SECRET),
         );
         assert!(missing.starts_with("HTTP/1.1 202"), "{}", missing);
 
@@ -906,10 +885,8 @@ mod tests {
         });
         let (port, stop, server) = start_server(SECRET, hint);
 
-        let response = send(
-            port,
-            &format!("GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
-        );
+        let response =
+            send(port, &format!("GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET));
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
         stop.stop();
@@ -931,10 +908,7 @@ mod tests {
 
         let by_header = send(
             port,
-            &format!(
-                "GET /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n",
-                SECRET
-            ),
+            &format!("GET /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n", SECRET),
         );
         assert!(by_header.starts_with("HTTP/1.1 202"), "{}", by_header);
 
@@ -964,13 +938,8 @@ mod tests {
         });
         let (port, stop, server) = start_server(SECRET, hint);
 
-        let response = send(
-            port,
-            &format!(
-                "POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n",
-                SECRET
-            ),
-        );
+        let response =
+            send(port, &format!("POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET));
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
         stop.stop();
@@ -1029,10 +998,8 @@ mod tests {
         let wrong = send(port, "GET /hook/site?k=nope HTTP/1.1\r\nhost: x\r\n\r\n");
         assert!(wrong.starts_with("HTTP/1.1 401"), "{}", wrong);
 
-        let wrong_param = send(
-            port,
-            &format!("GET /hook/site?x={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
-        );
+        let wrong_param =
+            send(port, &format!("GET /hook/site?x={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET));
         assert!(wrong_param.starts_with("HTTP/1.1 401"), "{}", wrong_param);
 
         let wrong_post = send(
@@ -1113,17 +1080,12 @@ mod tests {
 
         let put = send(
             port,
-            &format!(
-                "PUT /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n",
-                SECRET
-            ),
+            &format!("PUT /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n", SECRET),
         );
         assert!(put.starts_with("HTTP/1.1 405"), "{}", put);
 
-        let delete = send(
-            port,
-            &format!("DELETE /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
-        );
+        let delete =
+            send(port, &format!("DELETE /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET));
         assert!(delete.starts_with("HTTP/1.1 405"), "{}", delete);
 
         stop.stop();
@@ -1137,10 +1099,7 @@ mod tests {
         let (log, lines) = logger();
         let (port, stop, server) = start_server_with_log(SECRET, hint, log);
 
-        let ok = send(
-            port,
-            &format!("GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET),
-        );
+        let ok = send(port, &format!("GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET));
         assert!(ok.starts_with("HTTP/1.1 202"), "{}", ok);
 
         let denied = send(
@@ -1153,11 +1112,7 @@ mod tests {
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
         assert_eq!(lines.len(), 2, "{:?}", lines);
-        assert!(
-            lines[0].starts_with("hooksd: webhook request from 127.0.0.1:"),
-            "{}",
-            lines[0]
-        );
+        assert!(lines[0].starts_with("hooksd: webhook request from 127.0.0.1:"), "{}", lines[0]);
         assert!(lines[0].contains("GET /hook/site -> 202 Accepted"), "{}", lines[0]);
         assert!(lines[1].contains("POST /hook/site -> 401 Unauthorized"), "{}", lines[1]);
         for line in lines.iter() {
@@ -1171,8 +1126,7 @@ mod tests {
     fn a_loopback_proxy_logs_the_forwarded_client_and_keeps_the_peer_visible() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
         let (log, lines) = logger();
-        let (port, stop, server) =
-            start_server_with_trust(SECRET, clientip::loopback(), hint, log);
+        let (port, stop, server) = start_server_with_trust(SECRET, clientip::loopback(), hint, log);
 
         let response = send(
             port,
@@ -1200,8 +1154,7 @@ mod tests {
     fn a_trusted_proxy_with_only_x_real_ip_logs_that_address() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
         let (log, lines) = logger();
-        let (port, stop, server) =
-            start_server_with_trust(SECRET, clientip::loopback(), hint, log);
+        let (port, stop, server) = start_server_with_trust(SECRET, clientip::loopback(), hint, log);
 
         let response = send(
             port,
@@ -1240,11 +1193,7 @@ mod tests {
         stop.stop();
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
-        assert!(
-            lines[0].starts_with("hooksd: webhook request from 127.0.0.1:"),
-            "{}",
-            lines[0]
-        );
+        assert!(lines[0].starts_with("hooksd: webhook request from 127.0.0.1:"), "{}", lines[0]);
         assert!(!lines[0].contains("203.0.113"), "{}", lines[0]);
         assert!(!lines[0].contains("peer"), "{}", lines[0]);
     }
@@ -1279,20 +1228,13 @@ mod tests {
         let (log, lines) = logger();
         let (port, stop, server) = start_server_with_log(SECRET, hint, log);
 
-        let incomplete = send_request(
-            port,
-            &format!("GET /hook/site?k={} HTTP/1.1\r\n", SECRET),
-            true,
-        );
+        let incomplete =
+            send_request(port, &format!("GET /hook/site?k={} HTTP/1.1\r\n", SECRET), true);
         assert!(incomplete.starts_with("HTTP/1.1 400"), "{}", incomplete);
 
         let oversized = send(
             port,
-            &format!(
-                "GET /hook/site?k={} HTTP/1.1\r\nx: {}\r\n",
-                SECRET,
-                "a".repeat(MAX_HEAD)
-            ),
+            &format!("GET /hook/site?k={} HTTP/1.1\r\nx: {}\r\n", SECRET, "a".repeat(MAX_HEAD)),
         );
         assert!(oversized.starts_with("HTTP/1.1 431"), "{}", oversized);
 
@@ -1300,11 +1242,7 @@ mod tests {
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
         assert_eq!(lines.len(), 2, "{:?}", lines);
-        assert!(
-            lines[0].contains("GET /hook/site -> 400 Bad Request"),
-            "{}",
-            lines[0]
-        );
+        assert!(lines[0].contains("GET /hook/site -> 400 Bad Request"), "{}", lines[0]);
         assert!(
             lines[1].contains("GET /hook/site -> 431 Request Header Fields Too Large"),
             "{}",

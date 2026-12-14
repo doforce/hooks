@@ -299,10 +299,7 @@ mod tests {
             Some("main"),
             "the directory is on the branch it follows, not on a fixed commit"
         );
-        assert_eq!(
-            fs::read_to_string(fixture.dir.join("a.txt")).expect("read").trim(),
-            "one"
-        );
+        assert_eq!(fs::read_to_string(fixture.dir.join("a.txt")).expect("read").trim(), "one");
     }
 
     #[test]
@@ -316,10 +313,7 @@ mod tests {
         update(&job, &sha, false).expect("second");
         assert_eq!(fixture.head(), sha);
         assert_eq!(fixture.current_branch().as_deref(), Some("main"));
-        assert_eq!(
-            fs::read_to_string(fixture.dir.join("a.txt")).expect("read").trim(),
-            "two"
-        );
+        assert_eq!(fs::read_to_string(fixture.dir.join("a.txt")).expect("read").trim(), "two");
     }
 
     #[test]
@@ -451,4 +445,3 @@ mod tests {
         assert_eq!(fixture.head(), sha);
     }
 }
-

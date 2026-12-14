@@ -60,14 +60,8 @@ pub struct Config {
     pub jobs: Vec<Job>,
 }
 
-const TOP_KEYS: [&str; 6] = [
-    "state_dir",
-    "log_dir",
-    "keep_run_logs",
-    "keep_event_logs",
-    "webhook_trusted_proxies",
-    "jobs",
-];
+const TOP_KEYS: [&str; 6] =
+    ["state_dir", "log_dir", "keep_run_logs", "keep_event_logs", "webhook_trusted_proxies", "jobs"];
 
 pub const SECRET_ENV: &str = "HOOKS_SECRET";
 const JOB_KEYS: [&str; 14] = [
@@ -168,11 +162,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Config, String> {
             let mut nets = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 let text = item.as_str().ok_or_else(|| {
-                    format!(
-                        "webhook_trusted_proxies[{}] must be text, got {}",
-                        index,
-                        item.kind()
-                    )
+                    format!("webhook_trusted_proxies[{}] must be text, got {}", index, item.kind())
                 })?;
                 let net = IpNet::parse(text).ok_or_else(|| {
                     format!(
@@ -232,31 +222,25 @@ pub fn webhook_secret_for(jobs: &[Job], value: Option<String>) -> Result<Option<
     }
     match value {
         Some(secret) if !secret.trim().is_empty() => Ok(Some(secret)),
-        Some(_) => Err(format!(
-            "{} must not be empty when any job uses \"mode: webhook\"",
-            SECRET_ENV
-        )),
-        None => Err(format!(
-            "{} is required when any job uses \"mode: webhook\"",
-            SECRET_ENV
-        )),
+        Some(_) => {
+            Err(format!("{} must not be empty when any job uses \"mode: webhook\"", SECRET_ENV))
+        }
+        None => Err(format!("{} is required when any job uses \"mode: webhook\"", SECRET_ENV)),
     }
 }
 
 fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
     let where_ = format!("jobs[{}]", index);
-    let fields = raw
-        .fields()
-        .ok_or_else(|| format!("{}: must be a map, got {}", where_, raw.kind()))?;
+    let fields =
+        raw.fields().ok_or_else(|| format!("{}: must be a map, got {}", where_, raw.kind()))?;
     reject_unknown_keys(&where_, fields, &JOB_KEYS)?;
 
     let id = required_str(&where_, raw, "id")?;
     if id.is_empty() {
         return Err(format!("{}: id is empty", where_));
     }
-    let bad_char = id
-        .chars()
-        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')));
+    let bad_char =
+        id.chars().find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')));
     if let Some(c) = bad_char {
         return Err(format!(
             "{}: id {:?} contains {:?}, only letters, digits, '.', '_' and '-' are allowed",
@@ -313,10 +297,7 @@ fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
         Some(Value::Str(s)) if s == "poll" => Mode::Poll,
         Some(Value::Str(s)) if s == "webhook" => Mode::Webhook,
         Some(Value::Str(s)) => {
-            return Err(format!(
-                "{}: mode must be \"poll\" or \"webhook\", got {:?}",
-                where_, s
-            ))
+            return Err(format!("{}: mode must be \"poll\" or \"webhook\", got {:?}", where_, s))
         }
         Some(other) => {
             return Err(format!(
@@ -330,18 +311,13 @@ fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
     if mode == Mode::Webhook {
         for key in ["poll", "retry"] {
             if raw.get(key).is_some() {
-                return Err(format!(
-                    "{}: {} is only valid with \"mode: poll\"",
-                    where_, key
-                ));
+                return Err(format!("{}: {} is only valid with \"mode: poll\"", where_, key));
             }
         }
     }
 
     let clean = match raw.get("clean") {
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| format!("{}: clean must be true or false", where_))?,
+        Some(v) => v.as_bool().ok_or_else(|| format!("{}: clean must be true or false", where_))?,
         None => false,
     };
     let sync = match raw.get("sync") {
@@ -404,7 +380,11 @@ fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
 }
 
 // A typo in a key name would otherwise be silently ignored.
-fn reject_unknown_keys(where_: &str, fields: &[(String, Value)], known: &[&str]) -> Result<(), String> {
+fn reject_unknown_keys(
+    where_: &str,
+    fields: &[(String, Value)],
+    known: &[&str],
+) -> Result<(), String> {
     if let Some((key, _)) = fields.iter().find(|(k, _)| !known.contains(&k.as_str())) {
         let mut sorted: Vec<&str> = known.to_vec();
         sorted.sort_unstable();
@@ -441,10 +421,7 @@ fn whole_number(object: &Value, key: &str, default: u64) -> Result<u64, String> 
 
 fn optional_whole_number(object: &Value, key: &str) -> Result<Option<u64>, String> {
     match object.get(key) {
-        Some(v) => v
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| format!("{} must be a whole number", key)),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| format!("{} must be a whole number", key)),
         None => Ok(None),
     }
 }
@@ -495,7 +472,8 @@ jobs:
 
     #[test]
     fn resolves_relative_paths_against_the_config_file() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 state_dir: state
 jobs:
   - id: a
@@ -503,7 +481,8 @@ jobs:
     branch: main
     dir: work
     run: \"true\"
-")
+",
+        )
         .expect("valid");
         assert_eq!(cfg.state_dir, PathBuf::from("/srv/hooks/state"));
         assert_eq!(cfg.log_dir, PathBuf::from("/srv/hooks/state/logs"));
@@ -525,7 +504,8 @@ jobs:
 
     #[test]
     fn normalises_dot_dot_in_paths() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 state_dir: ../state/./x/../y
 jobs:
   - id: a
@@ -533,14 +513,16 @@ jobs:
     branch: main
     dir: /d
     run: \"true\"
-")
+",
+        )
         .expect("valid");
         assert_eq!(cfg.state_dir, PathBuf::from("/srv/state/y"));
     }
 
     #[test]
     fn parses_checkout_sync_with_clean() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 jobs:
   - id: a
     url: u
@@ -549,14 +531,16 @@ jobs:
     run: \"true\"
     sync: checkout
     clean: true
-")
+",
+        )
         .expect("valid");
         assert_eq!(cfg.jobs[0].sync, Sync::Checkout { clean: true });
     }
 
     #[test]
     fn accepts_a_command_list() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 jobs:
   - id: a
     url: u
@@ -565,28 +549,32 @@ jobs:
     run:
       - one
       - two
-")
+",
+        )
         .expect("valid");
         assert_eq!(cfg.jobs[0].commands, vec!["one".to_string(), "two".to_string()]);
     }
 
     #[test]
     fn accepts_a_flow_sequence_of_commands() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 jobs:
   - id: a
     url: u
     branch: main
     dir: /srv/a
     run: [one, \"two words\"]
-")
+",
+        )
         .expect("valid");
         assert_eq!(cfg.jobs[0].commands, vec!["one".to_string(), "two words".to_string()]);
     }
 
     #[test]
     fn per_job_log_retention_overrides_the_default() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 keep_run_logs: 7
 jobs:
   - id: a
@@ -595,7 +583,8 @@ jobs:
     dir: /d
     run: \"true\"
     keep_run_logs: 2
-")
+",
+        )
         .expect("valid");
         assert_eq!(cfg.keep_run_logs, 7);
         assert_eq!(cfg.jobs[0].keep_run_logs, Some(2));
@@ -604,7 +593,8 @@ jobs:
 
     #[test]
     fn rejects_unknown_keys() {
-        let err = parse_in("\
+        let err = parse_in(
+            "\
 jobs:
   - id: a
     url: u
@@ -612,7 +602,8 @@ jobs:
     dir: /srv/a
     run: \"true\"
     pol: 30
-")
+",
+        )
         .unwrap_err();
         assert!(err.contains("unknown key \"pol\""), "{}", err);
 
@@ -622,7 +613,8 @@ jobs:
 
     #[test]
     fn rejects_duplicate_ids() {
-        let err = parse_in("\
+        let err = parse_in(
+            "\
 jobs:
   - id: a
     url: u
@@ -634,7 +626,8 @@ jobs:
     branch: dev
     dir: /d
     run: \"true\"
-")
+",
+        )
         .unwrap_err();
         assert!(err.contains("duplicate id \"a\""), "{}", err);
     }
@@ -739,7 +732,8 @@ jobs:
 
     #[test]
     fn accepts_a_webhook_job_without_a_secret_in_the_config() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 jobs:
   - id: site
     mode: webhook
@@ -747,14 +741,16 @@ jobs:
     branch: main
     dir: /srv/site
     run: make build
-")
+",
+        )
         .expect("valid");
         assert_eq!(cfg.jobs[0].mode, Mode::Webhook);
     }
 
     #[test]
     fn rejects_webhook_secret_in_the_config() {
-        let err = parse_in("\
+        let err = parse_in(
+            "\
 webhook_secret: s3cret
 jobs:
   - id: site
@@ -763,14 +759,16 @@ jobs:
     branch: main
     dir: /d
     run: \"true\"
-")
+",
+        )
         .unwrap_err();
         assert!(err.contains("unknown key \"webhook_secret\""), "{}", err);
     }
 
     #[test]
     fn a_webhook_job_requires_a_secret_from_the_environment() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 jobs:
   - id: site
     mode: webhook
@@ -778,7 +776,8 @@ jobs:
     branch: main
     dir: /d
     run: \"true\"
-")
+",
+        )
         .expect("valid");
         let err = webhook_secret_for(&cfg.jobs, None).unwrap_err();
         assert!(err.contains("HOOKS_SECRET is required"), "{}", err);
@@ -792,7 +791,8 @@ jobs:
 
     #[test]
     fn rejects_an_unknown_mode() {
-        let err = parse_in("\
+        let err = parse_in(
+            "\
 jobs:
   - id: site
     mode: both
@@ -800,7 +800,8 @@ jobs:
     branch: main
     dir: /d
     run: \"true\"
-")
+",
+        )
         .unwrap_err();
         assert!(err.contains("mode must be"), "{}", err);
     }
@@ -820,8 +821,14 @@ jobs:
     #[test]
     fn trusted_proxies_default_to_loopback() {
         let cfg = parse_in(MINIMAL).expect("valid");
-        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("127.0.0.1".parse().unwrap())));
-        assert!(!cfg.webhook_trusted_proxies.iter().any(|net| net.contains("10.0.0.2".parse().unwrap())));
+        assert!(cfg
+            .webhook_trusted_proxies
+            .iter()
+            .any(|net| net.contains("127.0.0.1".parse().unwrap())));
+        assert!(!cfg
+            .webhook_trusted_proxies
+            .iter()
+            .any(|net| net.contains("10.0.0.2".parse().unwrap())));
     }
 
     #[test]
@@ -831,19 +838,29 @@ jobs:
             MINIMAL
         ))
         .expect("valid");
-        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("203.0.113.5".parse().unwrap())));
-        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("10.4.5.6".parse().unwrap())));
-        assert!(cfg.webhook_trusted_proxies.iter().any(|net| net.contains("fd12::1".parse().unwrap())));
-        assert!(!cfg.webhook_trusted_proxies.iter().any(|net| net.contains("127.0.0.1".parse().unwrap())));
+        assert!(cfg
+            .webhook_trusted_proxies
+            .iter()
+            .any(|net| net.contains("203.0.113.5".parse().unwrap())));
+        assert!(cfg
+            .webhook_trusted_proxies
+            .iter()
+            .any(|net| net.contains("10.4.5.6".parse().unwrap())));
+        assert!(cfg
+            .webhook_trusted_proxies
+            .iter()
+            .any(|net| net.contains("fd12::1".parse().unwrap())));
+        assert!(!cfg
+            .webhook_trusted_proxies
+            .iter()
+            .any(|net| net.contains("127.0.0.1".parse().unwrap())));
     }
 
     #[test]
     fn an_unparseable_trusted_proxy_is_refused() {
-        let err = parse_in(&format!(
-            "webhook_trusted_proxies:\n  - 10.0.0.0/8\n  - nope\n{}",
-            MINIMAL
-        ))
-        .expect_err("must refuse");
+        let err =
+            parse_in(&format!("webhook_trusted_proxies:\n  - 10.0.0.0/8\n  - nope\n{}", MINIMAL))
+                .expect_err("must refuse");
         assert!(err.contains("webhook_trusted_proxies[1]"), "{}", err);
 
         let not_a_list = parse_in(&format!("webhook_trusted_proxies: 10.0.0.1\n{}", MINIMAL))
@@ -853,7 +870,8 @@ jobs:
 
     #[test]
     fn a_poll_only_config_needs_no_secret() {
-        let cfg = parse_in("\
+        let cfg = parse_in(
+            "\
 jobs:
   - id: site
     mode: poll
@@ -861,11 +879,9 @@ jobs:
     branch: main
     dir: /d
     run: \"true\"
-")
+",
+        )
         .expect("valid");
-        assert_eq!(
-            webhook_secret_for(&cfg.jobs, None).expect("poll jobs need no secret"),
-            None
-        );
+        assert_eq!(webhook_secret_for(&cfg.jobs, None).expect("poll jobs need no secret"), None);
     }
 }

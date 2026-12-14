@@ -1,0 +1,75 @@
+#!/bin/sh
+# The local half of check.sh: format what is staged, then lint everything.
+#
+# Formatting works on the staged files only, so a commit never sweeps up work
+# that is not staged. Lint is the same clippy invocation check.sh runs, because
+# a warning that only fails in CI is a warning found by someone else. Tests stay
+# in check.sh: they build real git repositories and run real processes, which is
+# more than a commit needs to pay for.
+#
+# Hook installed once per checkout with:
+#   git config core.hooksPath .githooks
+# or skipped for one commit with:
+#   HOOKSD_SKIP_HOOKS=1 git commit -n ...
+set -eu
+
+if [ "${HOOKSD_SKIP_HOOKS:-}" = "1" ]; then
+  echo "pre-commit: HOOKSD_SKIP_HOOKS=1, not running the checks"
+  exit 0
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+git diff --cached --name-only -z --diff-filter=ACMR >"$tmp/staged.z"
+if [ ! -s "$tmp/staged.z" ]; then
+  echo "pre-commit: nothing staged"
+  exit 0
+fi
+
+tr '\0' '\n' <"$tmp/staged.z" >"$tmp/staged"
+git diff --name-only -z >"$tmp/unstaged.z"
+tr '\0' '\n' <"$tmp/unstaged.z" >"$tmp/unstaged"
+
+# A file staged and then edited again cannot be rustfmt'ed from the index, and
+# formatting it in the working tree would pull those later edits into the
+# commit. Leave it alone and say so; stage the rest when it is ready.
+grep -Fxf "$tmp/unstaged" "$tmp/staged" >"$tmp/partial" || true
+if [ -s "$tmp/partial" ]; then
+  echo "pre-commit: not formatting these, they have unstaged edits as well:"
+  sed 's/^/  /' "$tmp/partial"
+fi
+
+grep -Fxvf "$tmp/partial" "$tmp/staged" >"$tmp/settled" || true
+grep -E '\.rs$' "$tmp/settled" >"$tmp/format" || true
+
+# rustfmt one file at a time rather than cargo fmt: cargo fmt formats every
+# target in the package, including ones this commit does not touch, and would
+# turn an unrelated file into part of the commit.
+if [ -s "$tmp/format" ]; then
+  while IFS= read -r f; do
+    rustfmt --edition 2021 "$f"
+  done <"$tmp/format"
+  tr '\n' '\0' <"$tmp/format" | xargs -0 git add --
+fi
+
+# The repository claims clippy is clean and check.sh fails on any warning.
+if ! out=$(cargo clippy --manifest-path Cargo.toml --quiet --all-targets 2>&1); then
+  printf '%s\n' "$out" >&2
+  echo "pre-commit: clippy failed" >&2
+  exit 1
+fi
+if printf '%s\n' "$out" | grep -qE '^warning'; then
+  printf '%s\n' "$out" >&2
+  echo "pre-commit: clippy warnings are failures here; fix them rather than muting" >&2
+  exit 1
+fi
+
+git diff --cached --check || {
+  echo "pre-commit: the staged diff has whitespace errors" >&2
+  exit 1
+}
+
+echo "pre-commit: format, clippy and whitespace are clean"

@@ -279,9 +279,8 @@ reject webhooks.
 
 The shared secret comes from the `HOOKS_SECRET` environment variable. The
 endpoint accepts `GET` and `POST`; any other method answers `405 Method Not
-Allowed`. A `POST` must use `Content-Type: application/json` (optional
-parameters such as `charset` are allowed); a `GET` needs no content type.
-Every webhook request must present one of these credentials:
+Allowed`. Neither method requires a content type. Every webhook request must
+present one of these credentials:
 
 - The `k` query parameter, for example `/hook/docs?k=<secret>`. Percent-encoded
   values are decoded, and `+` stays literal. This is the easiest form for a GET.
@@ -293,11 +292,10 @@ Every webhook request must present one of these credentials:
 
 Any one matching credential authenticates the request.
 
-A missing or wrong credential answers `401 Unauthorized`; a non-JSON `POST`
-answers `415 Unsupported Media Type`; an unknown id or a poll-mode job answers
-`404 Not Found`; a known webhook job answers `202 Accepted`. A malformed or
-incomplete request answers `400 Bad Request`, and headers over 16 KiB answer
-`431 Request Header Fields Too Large`.
+A missing or wrong credential answers `401 Unauthorized`; an unknown id or a
+poll-mode job answers `404 Not Found`; a known webhook job answers
+`202 Accepted`. A malformed or incomplete request answers `400 Bad Request`,
+and headers over 16 KiB answer `431 Request Header Fields Too Large`.
 
 Every webhook request attempt logs one line to stderr for its final response, so
 an operator can tell whether a webhook reached the daemon:
@@ -309,21 +307,20 @@ logged, so a `?k=` secret does not reach the journal, and control characters in
 the request line are replaced.
 
 To trigger from GitHub, add a webhook with the payload URL
-`https://your-host/hook/<job-id>`, Content type `application/json`, and the
-secret set to the same value as `HOOKS_SECRET`. A push to the watched branch
-makes GitHub deliver an event; the webhook wakes the job and the commit
-comparison decides whether commands run.
+`https://your-host/hook/<job-id>` and the secret set to the same value as
+`HOOKS_SECRET`. GitHub's chosen content type does not matter; a push to the
+watched branch makes GitHub deliver an event, the webhook wakes the job and the
+commit comparison decides whether commands run.
 
 To trigger by hand:
 
     curl "http://127.0.0.1:8931/hook/docs?k=$HOOKS_SECRET"
 
     curl -X POST http://127.0.0.1:8931/hook/docs \
-      -H 'Content-Type: application/json' \
       -H "X-Webhook-Secret: $HOOKS_SECRET" \
       -d '{}'
 
-The JSON body is ignored after authentication. The body is read only to verify a
+The body is ignored after authentication. The body is read only to verify a
 GitHub HMAC signature. The commit comparison stays the only thing that decides
 whether commands run, so even an authenticated request can do no more than make
 the daemon ask git once. A webhook that arrives while the branch is still at the

@@ -60,9 +60,9 @@ startup, and run only when a webhook names them. Running both modes for one job
 wastes probes and makes behaviour depend on which trigger arrives first.
 
 **The webhook is an authenticated hint, and its body is meaningless.** The
-endpoint accepts `GET` and `POST`; other methods answer `405`. A `POST` must
-name `application/json` as its content type, while a `GET` needs no content
-type. A request must present a credential from the `HOOKS_SECRET` environment
+endpoint accepts `GET` and `POST`; other methods answer `405`, and neither
+method requires a content type. A request must present a credential from the
+`HOOKS_SECRET` environment
 variable: the `k` query parameter (URL percent-decoded, literal `+` kept),
 `X-Webhook-Secret`, `Authorization: Bearer`, or GitHub's
 `X-Hub-Signature-256` HMAC over a `POST`'s raw body. Any one matching

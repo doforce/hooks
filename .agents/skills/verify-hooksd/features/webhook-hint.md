@@ -6,14 +6,13 @@
 - A webhook-mode job has no polling thread and is not probed at startup.
 - `GET /hook/<job-id>` and `POST /hook/<job-id>` wake that webhook job;
   poll-mode jobs reject webhooks and other methods answer 405.
-- A `POST` requires `Content-Type: application/json`; a `GET` needs no
-  content type. Every request presents the secret from `HOOKS_SECRET` as the
-  `k` query parameter (for example `?k=<secret>`, percent-decoded with `+`
-  kept literal), `X-Webhook-Secret`, `Authorization: Bearer`, or for a `POST`
-  GitHub's `X-Hub-Signature-256` HMAC over the raw body.
-- Answers 202 for a known webhook job, 401 for a missing/wrong credential, 405 for
-  an unsupported method, 415 for a non-JSON `POST`, and 404 for an unknown id
-  or a poll-mode job.
+- Neither `GET` nor `POST` requires a content type. Every request presents the
+  secret from `HOOKS_SECRET` as the `k` query parameter (for example
+  `?k=<secret>`, percent-decoded with `+` kept literal), `X-Webhook-Secret`,
+  `Authorization: Bearer`, or for a `POST` GitHub's `X-Hub-Signature-256`
+  HMAC over the raw body.
+- Answers 202 for a known webhook job, 401 for a missing/wrong credential, 405
+  for an unsupported method, and 404 for an unknown id or a poll-mode job.
 - Logs one console line per request with peer, method, path without its query
   string, and status, so a webhook delivery can be seen without leaking `?k=`.
 - Reads the body only to verify the GitHub signature. The payload never authorises
@@ -48,16 +47,16 @@ Start the daemon in the background with the script, which waits for the
     curl -s -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8931/hook/site?k=$HOOKS_SECRET"
     # 202 (GET with no content type)
     curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8931/hook/site \
-      -H 'Content-Type: application/json' -H 'X-Webhook-Secret: verify-secret' -d '{}'
+      -H 'X-Webhook-Secret: verify-secret' -d '{}'
     # 202
     grep 'webhook request' "$base/evidence/daemon.stderr"
     curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8931/hook/nope \
-      -H 'Content-Type: application/json' -H 'X-Webhook-Secret: verify-secret' -d '{}'
+      -H 'X-Webhook-Secret: verify-secret' -d '{}'
     # 404
     body='{}'
     signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$HOOKS_SECRET" -hex | sed 's/^.*= //')
     curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8931/hook/site \
-      -H 'Content-Type: application/json' -H "X-Hub-Signature-256: sha256=$signature" -d "$body"
+      -H "X-Hub-Signature-256: sha256=$signature" -d "$body"
     # 202
     sleep 2 && tail -1 "$base/site/state.txt"     # v2
 

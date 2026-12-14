@@ -4,8 +4,8 @@
 // comparison stays the only thing that decides whether commands run. The body
 // is read only to verify GitHub's HMAC signature; its JSON payload is never
 // interpreted. Authentication keeps strangers from making the daemon ask git at
-// all, POST requests must be JSON so a form post cannot slip in, and a GET may
-// carry its credential in the query string with no content type.
+// all, and either method may carry its credential in the query string with no
+// content type.
 
 use crate::sha256::HmacSha256;
 use std::io::{Read, Write};
@@ -247,17 +247,6 @@ fn handle(
             return respond(stream, peer, target, log, 401, "unauthorized\n");
         }
     }
-    if is_post && !json_content_type(&text) {
-        return respond(
-            stream,
-            peer,
-            target,
-            log,
-            415,
-            "content-type must be application/json\n",
-        );
-    }
-
     let id = match job_from_request(&request) {
         Some(id) => id,
         None => return respond(stream, peer, target, log, 404, "no job in the path\n"),
@@ -287,14 +276,6 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
             None
         }
     })
-}
-
-fn json_content_type(head: &str) -> bool {
-    let Some(value) = header_value(head, "content-type") else {
-        return false;
-    };
-    let media_type = value.split(';').next().unwrap_or("").trim();
-    media_type.eq_ignore_ascii_case("application/json")
 }
 
 // Any one matching credential authenticates. Each candidate is compared in
@@ -482,7 +463,6 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
         _ => "OK",
     }
@@ -648,15 +628,6 @@ mod tests {
     }
 
     #[test]
-    fn only_application_json_is_accepted() {
-        assert!(json_content_type("POST /hook/site HTTP/1.1\r\ncontent-type: application/json"));
-        assert!(json_content_type("POST /hook/site HTTP/1.1\r\nContent-Type: Application/JSON; charset=utf-8"));
-        assert!(!json_content_type("POST /hook/site HTTP/1.1\r\ncontent-type: text/plain"));
-        assert!(!json_content_type("POST /hook/site HTTP/1.1\r\ncontent-type: application/jsonp"));
-        assert!(!json_content_type("POST /hook/site HTTP/1.1\r\nhost: x"));
-    }
-
-    #[test]
     fn delivers_a_hint_to_the_matching_job() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_for_hint = seen.clone();
@@ -705,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_json_content_types() {
+    fn accepts_a_post_without_a_json_content_type() {
         let seen = Arc::new(std::sync::Mutex::new(0usize));
         let seen_for_hint = seen.clone();
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
@@ -721,7 +692,7 @@ mod tests {
                 SECRET
             ),
         );
-        assert!(plain.starts_with("HTTP/1.1 415"), "{}", plain);
+        assert!(plain.starts_with("HTTP/1.1 202"), "{}", plain);
 
         let missing = send(
             port,
@@ -730,11 +701,11 @@ mod tests {
                 SECRET
             ),
         );
-        assert!(missing.starts_with("HTTP/1.1 415"), "{}", missing);
+        assert!(missing.starts_with("HTTP/1.1 202"), "{}", missing);
 
         stop.store(true, Ordering::SeqCst);
         server.join().expect("join").expect("serve");
-        assert_eq!(*seen.lock().expect("lock"), 0, "rejected requests must not trigger a job");
+        assert_eq!(*seen.lock().expect("lock"), 2);
     }
 
     fn github_request(path: &str, body: &str, signature: &str) -> String {
@@ -808,17 +779,17 @@ mod tests {
     }
 
     #[test]
-    fn a_github_request_still_requires_a_json_content_type() {
+    fn a_github_request_needs_no_json_content_type() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
         let (port, stop, server) = start_server(SECRET, hint);
         let body = r#"{"zen":"Keep it logically awesome."}"#;
         let request = format!(
-            "POST /hook/site HTTP/1.1\r\nhost: x\r\ncontent-type: text/plain\r\nx-hub-signature-256: sha256=c668be75df0875322f55152185fadce9336a1a2eb9f4f03ce2c60ca068fc635b\r\ncontent-length: {}\r\n\r\n{}",
+            "POST /hook/site HTTP/1.1\r\nhost: x\r\nx-hub-signature-256: sha256=c668be75df0875322f55152185fadce9336a1a2eb9f4f03ce2c60ca068fc635b\r\ncontent-length: {}\r\n\r\n{}",
             body.len(),
             body
         );
         let response = send(port, &request);
-        assert!(response.starts_with("HTTP/1.1 415"), "{}", response);
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
         stop.store(true, Ordering::SeqCst);
         server.join().expect("join").expect("serve");
     }
@@ -894,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn a_post_with_the_query_secret_and_json_triggers_the_job() {
+    fn a_post_with_the_query_secret_triggers_the_job() {
         let seen = Arc::new(std::sync::Mutex::new(0usize));
         let seen_for_hint = seen.clone();
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
@@ -908,7 +879,7 @@ mod tests {
         let response = send(
             port,
             &format!(
-                "POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{{}}",
+                "POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n",
                 SECRET
             ),
         );
@@ -1019,7 +990,7 @@ mod tests {
     }
 
     #[test]
-    fn a_post_with_a_query_secret_still_requires_json() {
+    fn a_post_with_a_query_secret_needs_no_content_type() {
         let seen = Arc::new(std::sync::Mutex::new(0usize));
         let seen_for_hint = seen.clone();
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
@@ -1035,11 +1006,11 @@ mod tests {
                 SECRET
             ),
         );
-        assert!(response.starts_with("HTTP/1.1 415"), "{}", response);
+        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
         stop.store(true, Ordering::SeqCst);
         server.join().expect("join").expect("serve");
-        assert_eq!(*seen.lock().expect("lock"), 0, "rejected requests must not trigger a job");
+        assert_eq!(*seen.lock().expect("lock"), 1);
     }
 
     #[test]

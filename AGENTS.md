@@ -114,6 +114,9 @@ format and is checked by the suite.
 - A test that needs a filesystem uses scratch space it owns and removes.
 - A comment explains why a decision was made, not what the line does.
 - Commits are type(scope): subject, with the reasoning in the body.
+- Bump the version in the same change as any code change. The startup log
+  prints the version, so code that moves without a bump leaves the journal
+  naming a build that is not the one running.
 
 Every rule below is paired with the thing that fails when it is broken. A rule
 with nothing enforcing it is a rule that will decay, so the checker column is
@@ -124,18 +127,21 @@ the real statement and the rule is its explanation.
 | Converts days to seconds in one place only | check/day-arithmetic.sh |
 | Retention keeps N days as today plus N-1 | check/day-arithmetic.sh, plus the tests it guards |
 | A script finds the repository root from git, not by counting /.. | check/script-root.sh |
+| Code changes bump the package version in the same change | check/version-bump.sh |
 | Tests, clippy and the rules above all pass | check.sh, and CI runs check.sh verbatim |
 
 Run everything with:
 
     ./check.sh
 
-What the two checkers do not cover, and why, is worth knowing before trusting
+What the three checkers do not cover, and why, is worth knowing before trusting
 them. check/day-arithmetic.sh bans a literal, so a wrong day count expressed
 without 86400 still passes; the tests around retention are what catch that.
 check/script-root.sh bans one shape of path arithmetic, so a script that is
 wrong for a different reason still passes; the verification drive is what
-catches that.
+catches that. check/version-bump.sh proves the version string moved, not that
+it moved by enough for the change; choosing patch, minor, or major stays a
+judgement about the change itself.
 
 ## When a rule cannot be checked
 

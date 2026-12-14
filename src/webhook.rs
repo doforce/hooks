@@ -39,7 +39,7 @@ pub fn serve(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
-    eprintln!("hooksd: webhook hints on http://{}", addr);
+    eprintln!("hooksd: webhook hints on http://{} version={}", addr, crate::VERSION);
     loop {
         if stop.load(Ordering::SeqCst) {
             return Ok(());

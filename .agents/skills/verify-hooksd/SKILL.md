@@ -38,7 +38,7 @@ Build once:
 
     cd <repo root>
     cargo build --release        # target/release/hooksd
-    ./target/release/hooksd --version   # hooksd 0.1.0
+    ./target/release/hooksd --version   # hooksd 1.0.0
 
 Four modes, and the choice matters for the proof:
 

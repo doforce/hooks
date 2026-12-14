@@ -14,14 +14,20 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::wake::Stop;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+
 // How long a group gets to exit after SIGTERM before SIGKILL.
 const KILL_GRACE: Duration = Duration::from_secs(5);
+// How often the group is re-checked while waiting for that grace to run out.
 const POLL: Duration = Duration::from_millis(20);
+// A child exit cannot be awaited without a waitpid thread, so the wait is a
+// wakeup every this often plus a condition variable for shutdown. It costs
+// nothing while no job runs.
+const RUN_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -40,14 +46,14 @@ pub struct RunReport {
 
 pub struct Runner {
     dir: PathBuf,
-    interrupted: Arc<AtomicBool>,
+    stop: Arc<Stop>,
 }
 
 impl Runner {
-    pub fn new(state_dir: &Path, interrupted: Arc<AtomicBool>) -> std::io::Result<Runner> {
+    pub fn new(state_dir: &Path, stop: Arc<Stop>) -> std::io::Result<Runner> {
         let dir = state_dir.join("running");
         fs::create_dir_all(&dir)?;
-        Ok(Runner { dir, interrupted })
+        Ok(Runner { dir, stop })
     }
 
     fn record_path(&self, id: &str) -> PathBuf {
@@ -161,7 +167,7 @@ impl Runner {
                     };
                 }
                 Ok(None) => {
-                    if self.interrupted.load(Ordering::SeqCst) {
+                    if self.stop.stopped() {
                         terminate_group(pgid);
                         let _ = child.wait();
                         break Outcome::Interrupted;
@@ -171,7 +177,11 @@ impl Runner {
                         let _ = child.wait();
                         break Outcome::TimedOut { duration: started.elapsed() };
                     }
-                    thread::sleep(POLL);
+                    // Sleep until the next look, but let a shutdown cut the sleep
+                    // short: a stop must not wait out the remaining interval.
+                    let seen = self.stop.epoch();
+                    let wake_at = (Instant::now() + RUN_POLL).min(deadline);
+                    self.stop.wait_change(seen, wake_at);
                 }
                 Err(e) => break Outcome::SpawnError(format!("cannot wait for the child: {}", e)),
             }
@@ -314,7 +324,7 @@ mod tests {
     }
 
     fn runner(dir: &Path) -> Runner {
-        Runner::new(dir, Arc::new(AtomicBool::new(false))).expect("runner")
+        Runner::new(dir, Stop::new()).expect("runner")
     }
 
     #[test]
@@ -427,15 +437,22 @@ mod tests {
     #[test]
     fn interruption_stops_the_run() {
         let base = temp_dir("interrupt");
-        let flag = Arc::new(AtomicBool::new(false));
-        let runner = Runner::new(&base, flag.clone()).expect("runner");
+        let stop = Stop::new();
+        let runner = Runner::new(&base, stop.clone()).expect("runner");
         let job = job("long", &base, &["sleep 919"], 120);
         let logs = base.join("logs");
         let handle = thread::spawn(move || runner.run(&job, &"0".repeat(40), &logs));
         thread::sleep(Duration::from_millis(300));
-        flag.store(true, Ordering::SeqCst);
+        let stopped_at = Instant::now();
+        stop.stop();
         let report = handle.join().expect("join").expect("run");
         assert_eq!(report.outcome, Outcome::Interrupted);
+        // The wait between looks must be cut short by the stop, not run out.
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(1),
+            "an interrupted run must stop at once, took {:?}",
+            stopped_at.elapsed()
+        );
         assert_no_leftovers("sleep 919");
     }
 

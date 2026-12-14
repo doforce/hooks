@@ -43,8 +43,18 @@ successful exit has to take background children with it. A child that outlives
 its run leaves two of them running the same deployment next time.
 
 **Waiting has to be interruptible.** A shutdown must be noticed while a job is
-sleeping through a long poll, not after it finishes. Slicing the wait is the
-only reason shutdown can take milliseconds when a poll interval is minutes.
+sleeping through a long poll, not after it finishes. A wait that blocks until an
+event is the only reason shutdown can take milliseconds when a poll interval is
+minutes.
+
+**A wait blocks on an event; it does not re-check a flag on a timer.** Every
+thread that has nothing to do must be asleep in a condition variable, or in
+`poll()` on the stop pipe. Slicing a sleep to look at the stop flag is how
+shutdown latency was solved before, and it costs a fixed share of a core on an
+idle machine, forever, per job. Measured on this machine: 60 wakeups a second and
+0.45% of a core with nothing to watch, against 0 and unmeasurable once the waits
+block. The proof is `.agents/skills/verify-hooksd/scripts/idle-cost.sh <pid>`
+against a running binary; a test can see shutdown latency but not this.
 
 **A zombie is dead.** A process that has already exited cannot be killed, and
 treating it as alive turns a fast shutdown into a slow one.

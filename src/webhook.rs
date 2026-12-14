@@ -9,9 +9,9 @@
 
 use crate::clientip::{self, IpNet};
 use crate::sha256::HmacSha256;
+use crate::wake::{self, Stop};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -73,9 +73,24 @@ fn job_from_request(request: &RequestLine<'_>) -> Option<String> {
 
 type Logger = Arc<dyn Fn(&str) + Send + Sync>;
 
+// The descriptor behind a TcpListener, so it can be one of the fds in a poll().
+// std keeps it to itself, and this is the only way to both accept the connection
+// and sleep in the same thread without a crate.
+fn listener_fd(listener: &TcpListener) -> std::io::Result<i32> {
+    use std::os::unix::io::AsRawFd;
+    let fd = listener.as_raw_fd();
+    if fd < 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the listener has no descriptor",
+        ));
+    }
+    Ok(fd)
+}
+
 pub fn serve(
     addr: &str,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     secret: String,
     trusted: Vec<IpNet>,
     on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
@@ -88,39 +103,70 @@ pub fn serve(
 // Takes an already bound listener so tests can learn the port without racing
 // another test for the same freed address. The logger is a parameter so tests
 // can assert the exact console lines without capturing the process's stderr.
+//
+// The listener blocks in poll() on its own socket plus the stop pipe, so an idle
+// daemon sleeps instead of waking 20 times a second to ask whether it was told
+// to stop.
 fn serve_listener(
     listener: TcpListener,
     addr: &str,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     secret: String,
     trusted: Vec<IpNet>,
     on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     log: Logger,
 ) -> std::io::Result<()> {
     let trusted = Arc::new(trusted);
+    // Non-blocking so the accept after a ready poll can never block on a
+    // connection that was reset between the two calls. The poll does the
+    // waiting; accept only collects.
     listener.set_nonblocking(true)?;
+    let listener_fd = listener_fd(&listener)?;
+    let Some(wake_fd) = stop.wake_fd() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the listener needs a stop with a wake pipe",
+        ));
+    };
     eprintln!("hooksd: webhook listener on http://{} version={}", addr, crate::VERSION);
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.stopped() {
             return Ok(());
         }
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                let on_hint = on_hint.clone();
-                let secret = secret.clone();
-                let trusted = trusted.clone();
-                let log = log.clone();
-                thread::spawn(move || {
-                    let _ =
-                        handle(stream, peer, secret, &trusted, on_hint.as_ref(), log.as_ref());
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
+        match wake::wait_any(&[listener_fd, wake_fd]) {
+            Ok(0) => match listener.accept() {
+                Ok((stream, peer)) => {
+                    let on_hint = on_hint.clone();
+                    let secret = secret.clone();
+                    let trusted = trusted.clone();
+                    let log = log.clone();
+                    thread::spawn(move || {
+                        let _ = handle(stream, peer, secret, &trusted, on_hint.as_ref(), log.as_ref());
+                    });
+                }
+                // Reported ready and then refused: a queued connection was reset
+                // before accept, which is a client's problem, not ours.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::ConnectionAborted =>
+                {
+                    continue
+                }
+                Err(e) => {
+                    // A descriptor problem repeats forever, so give it a pause
+                    // rather than a spin. One connection failing is not one.
+                    eprintln!("hooksd: webhook accept failed: {}", e);
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            },
+            // The stop pipe: either a signal wrote a byte or stop() did.
+            Ok(_) => {
+                stop.stop();
+                return Ok(());
             }
             Err(e) => {
-                eprintln!("hooksd: webhook accept failed: {}", e);
-                thread::sleep(Duration::from_millis(200));
+                eprintln!("hooksd: webhook listener could not wait: {}", e);
+                return Err(e);
             }
         }
     }
@@ -505,7 +551,7 @@ mod tests {
 
     const SECRET: &str = "s3cret-token";
 
-    fn start_server(secret: &str, hint: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> (u16, Arc<AtomicBool>, thread::JoinHandle<std::io::Result<()>>) {
+    fn start_server(secret: &str, hint: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> (u16, Arc<Stop>, thread::JoinHandle<std::io::Result<()>>) {
         let log: Logger = Arc::new(|_: &str| {});
         start_server_with_log(secret, hint, log)
     }
@@ -514,7 +560,7 @@ mod tests {
         secret: &str,
         hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         log: Logger,
-    ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<std::io::Result<()>>) {
+    ) -> (u16, Arc<Stop>, thread::JoinHandle<std::io::Result<()>>) {
         start_server_with_trust(secret, clientip::loopback(), hint, log)
     }
 
@@ -523,11 +569,11 @@ mod tests {
         trusted: Vec<IpNet>,
         hint: Arc<dyn Fn(&str) -> bool + Send + Sync>,
         log: Logger,
-    ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<std::io::Result<()>>) {
+    ) -> (u16, Arc<Stop>, thread::JoinHandle<std::io::Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let addr = format!("127.0.0.1:{}", port);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Stop::with_wake().expect("wake pipe");
         let stop_for_server = stop.clone();
         let secret = secret.to_string();
         let server = thread::spawn(move || {
@@ -685,7 +731,7 @@ mod tests {
         let not_found = send(port, &valid_request("/hook/nope"));
         assert!(not_found.starts_with("HTTP/1.1 404"), "{}", not_found);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(seen.lock().expect("lock").as_slice(), &["site".to_string(), "nope".to_string()]);
     }
@@ -712,7 +758,7 @@ mod tests {
         );
         assert!(wrong.starts_with("HTTP/1.1 401"), "{}", wrong);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0, "unauthorized requests must not trigger a job");
     }
@@ -745,7 +791,7 @@ mod tests {
         );
         assert!(missing.starts_with("HTTP/1.1 202"), "{}", missing);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 2);
     }
@@ -775,7 +821,7 @@ mod tests {
         let response = send(port, &github_request("/hook/site", body, signature));
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 1);
     }
@@ -800,7 +846,7 @@ mod tests {
         let response = send(port, &github_request("/hook/site", body, wrong_key));
         assert!(response.starts_with("HTTP/1.1 401"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0);
     }
@@ -816,7 +862,7 @@ mod tests {
         let request = github_request("/hook/site", &body, &format!("sha256={}", digest));
         let response = send(port, &request);
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
     }
 
@@ -832,7 +878,7 @@ mod tests {
         );
         let response = send(port, &request);
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
     }
 
@@ -846,7 +892,7 @@ mod tests {
         );
         let response = send(port, &request);
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
     }
 
@@ -866,7 +912,7 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(seen.lock().expect("lock").as_slice(), &["site".to_string()]);
     }
@@ -901,7 +947,7 @@ mod tests {
         );
         assert!(by_bearer.starts_with("HTTP/1.1 202"), "{}", by_bearer);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 2);
     }
@@ -927,7 +973,7 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 1);
     }
@@ -963,7 +1009,7 @@ mod tests {
             wrong_query_right_header
         );
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
     }
 
@@ -995,7 +1041,7 @@ mod tests {
         );
         assert!(wrong_post.starts_with("HTTP/1.1 401"), "{}", wrong_post);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0, "unauthorized requests must not trigger a job");
     }
@@ -1009,7 +1055,7 @@ mod tests {
         let response = send(port, "GET /hook/site?k=s3cret%2Dtoken HTTP/1.1\r\nhost: x\r\n\r\n");
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
     }
 
@@ -1027,7 +1073,7 @@ mod tests {
         let space = send(port, "GET /hook/site?k=a%20b HTTP/1.1\r\nhost: x\r\n\r\n");
         assert!(space.starts_with("HTTP/1.1 401"), "{}", space);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
     }
 
@@ -1050,7 +1096,7 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 1);
     }
@@ -1080,7 +1126,7 @@ mod tests {
         );
         assert!(delete.starts_with("HTTP/1.1 405"), "{}", delete);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0, "unsupported methods must not trigger a job");
     }
@@ -1103,7 +1149,7 @@ mod tests {
         );
         assert!(denied.starts_with("HTTP/1.1 401"), "{}", denied);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
         assert_eq!(lines.len(), 2, "{:?}", lines);
@@ -1137,7 +1183,7 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
         assert_eq!(lines.len(), 1, "{:?}", lines);
@@ -1166,7 +1212,7 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
         assert!(
@@ -1191,7 +1237,7 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
         assert!(
@@ -1222,7 +1268,7 @@ mod tests {
         );
         assert!(spoofed_unknown.starts_with("HTTP/1.1 401"), "{}", spoofed_unknown);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0);
     }
@@ -1250,7 +1296,7 @@ mod tests {
         );
         assert!(oversized.starts_with("HTTP/1.1 431"), "{}", oversized);
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         server.join().expect("join").expect("serve");
         let lines = lines.lock().expect("lock");
         assert_eq!(lines.len(), 2, "{:?}", lines);
@@ -1277,7 +1323,7 @@ mod tests {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
         let result = serve(
             &addr,
-            Arc::new(AtomicBool::new(false)),
+            Stop::with_wake().expect("wake pipe"),
             SECRET.to_string(),
             clientip::loopback(),
             hint,

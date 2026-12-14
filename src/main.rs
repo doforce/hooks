@@ -16,6 +16,7 @@ mod state;
 #[cfg(test)]
 mod testutil;
 mod value;
+mod wake;
 mod webhook;
 mod yaml;
 
@@ -23,33 +24,17 @@ use daemon::WakeTable;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use wake::Stop;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-// Set by SIGTERM or SIGINT. Every loop reads it through the same atomic.
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_signal(_signal: i32) {
-    STOP.store(true, Ordering::SeqCst);
-}
-
-// std has no signal API, so declare the two libc calls directly. No crate needed.
-fn install_signal_handlers() {
-    extern "C" {
-        fn signal(signum: i32, handler: usize) -> usize;
-    }
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
-    let handler = on_signal as extern "C" fn(i32) as usize;
-    unsafe {
-        signal(SIGINT, handler);
-        signal(SIGTERM, handler);
-    }
-}
+// How often housekeeping looks at the calendar. A day boundary is not worth a
+// timer per second, and the worst case is that yesterday's logs survive a few
+// more hours than the retention says.
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(3600);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -114,24 +99,29 @@ fn run(options: cli::Cli) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    install_signal_handlers();
+    // One stop event, built before any signal can arrive. with_wake gives the
+    // signal handler a pipe to write to, which is the only thing a handler is
+    // allowed to do.
+    let stop = match Stop::with_wake() {
+        Ok(stop) => stop,
+        Err(e) => {
+            eprintln!("hooksd: cannot create the wake pipe: {}", e);
+            return ExitCode::from(1);
+        }
+    };
+    wake::install_signal_handlers(&stop);
     // Foreground means the operator is watching, so echo every event to stderr.
-    let engine = match daemon::Engine::new(&config, Arc::new(AtomicBool::new(false)), options.foreground) {
+    let engine = match daemon::Engine::new(&config, stop.clone(), options.foreground) {
         Ok(engine) => Arc::new(engine),
         Err(e) => {
             eprintln!("hooksd: cannot prepare {}: {}", config.state_dir.display(), e);
             return ExitCode::from(1);
         }
     };
-    // The signal handler flips the static; hand the engine a view that reads it.
-    let stop = engine.stop_flag();
-    let bridge_stop = stop.clone();
-    thread::spawn(move || {
-        while !STOP.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(50));
-        }
-        bridge_stop.store(true, Ordering::SeqCst);
-    });
+    // The handler writes one byte; this thread turns it into a stop and wakes
+    // every condvar waiter at once. It never returns, so it is detached.
+    let signal_stop = stop.clone();
+    thread::spawn(move || signal_stop.wait_for_signal());
     engine.reap();
     engine.prune_logs(&retention(&config), config.keep_event_logs);
 
@@ -224,7 +214,9 @@ fn watch(
         })
     });
 
-    // Housekeeping loop: prune once a day, when the calendar date changes.
+    // Housekeeping loop: prune once a day, when the calendar date changes. It
+    // sleeps on the stop event rather than on a clock, so it costs nothing until
+    // the hour is up or a shutdown arrives.
     let mut last_pruned = crate::events::day_stamp(crate::state::now());
     {
         let config = config.clone();
@@ -232,8 +224,12 @@ fn watch(
         let stop = stop.clone();
         thread::spawn(move || {
             let jobs_keep = retention(&config);
-            while !stop.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_secs(30));
+            loop {
+                let seen = stop.epoch();
+                let (stopped, _) = stop.wait_change(seen, Instant::now() + HOUSEKEEPING_INTERVAL);
+                if stopped {
+                    return;
+                }
                 let today = crate::events::day_stamp(crate::state::now());
                 if today != last_pruned {
                     last_pruned = today.clone();
@@ -243,10 +239,11 @@ fn watch(
         });
     }
 
-    // Wait for a signal. The loops notice the same flag and wind down on their own.
-    while !stop.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(100));
-    }
+    // The stop event wakes the poll loops and the listener. A webhook loop is
+    // blocked on its channel, which the stop event cannot reach, so send it the
+    // one message that makes it look at the flag.
+    stop.wait();
+    daemon::wake_all(&table);
     for handle in loops {
         let _ = handle.join();
     }

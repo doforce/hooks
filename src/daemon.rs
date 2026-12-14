@@ -10,13 +10,9 @@ use crate::value::Value;
 use crate::probe::{self, Probe};
 use crate::state::{now, JobState, Store};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::wake::Stop;
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
-
-// A sleeping job wakes this often to look at the stop flag.
-const SLEEP_SLICE: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -56,23 +52,23 @@ pub struct Engine {
     events: EventLog,
     log_dir: PathBuf,
     verbose: bool,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
 }
 
 impl Engine {
-    pub fn new(config: &Config, interrupted: Arc<AtomicBool>, verbose: bool) -> std::io::Result<Engine> {
+    pub fn new(config: &Config, stop: Arc<Stop>, verbose: bool) -> std::io::Result<Engine> {
         let store = Store::new(&config.state_dir);
         store.ensure()?;
         let events = EventLog::new(&config.log_dir.join("events"));
         events.ensure()?;
-        let runner = Runner::new(&config.state_dir, interrupted.clone())?;
+        let runner = Runner::new(&config.state_dir, stop.clone())?;
         Ok(Engine {
             store,
             runner,
             events,
             log_dir: config.log_dir.clone(),
             verbose,
-            stop: interrupted,
+            stop,
         })
     }
 
@@ -80,7 +76,7 @@ impl Engine {
     pub fn new_bare(config: &Config) -> Engine {
         let store = Store::new(&config.state_dir);
         let _ = store.ensure();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Stop::new();
         Engine {
             store,
             runner: Runner::new(&config.state_dir, stop.clone()).expect("runner"),
@@ -91,8 +87,8 @@ impl Engine {
         }
     }
 
-    // The flag that stops every loop, shared with the signal handler.
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+    // The one shutdown event, shared by every loop, the listener and the runs.
+    pub fn stop_flag(&self) -> Arc<Stop> {
         self.stop.clone()
     }
 
@@ -415,13 +411,16 @@ fn short_len(sha: &str) -> usize {
     }
 }
 
-// One poll job's loop: probe now, then wait out the poll interval in slices so
-// a stop signal is noticed even when the interval is minutes long. Only jobs in
-// Mode::Poll get this thread.
+// One poll job's loop: probe now, then sleep until the poll interval is over.
+//
+// The wait is a condition variable rather than a slice of sleeps, so an idle job
+// costs nothing between polls and a stop still lands in milliseconds. Slicing
+// the wait is what made a shutdown fast before, and sleeping until woken is what
+// makes it fast without the 10 wakeups a second each slice cost.
 pub fn job_loop(job: Job, engine: Arc<Engine>) {
     let stop = engine.stop_flag();
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.stopped() {
             return;
         }
         let cycle = engine.cycle(&job);
@@ -431,36 +430,36 @@ pub fn job_loop(job: Job, engine: Arc<Engine>) {
         if cycle.action == Action::GaveUp {
             wait = wait.max(job.retry);
         }
+        // The wait ends at the deadline or as soon as a stop lands; the loop
+        // re-reads the flag before it probes anything.
         let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            let slice = deadline
-                .saturating_duration_since(Instant::now())
-                .min(SLEEP_SLICE);
-            thread::sleep(slice);
+        let seen = stop.epoch();
+        if stop.wait_change(seen, deadline).0 {
+            return;
         }
     }
 }
 
 // One webhook job's loop. It has no timer and never probes on its own: it waits
 // for the webhook listener to send a trigger, and stops promptly on shutdown.
+//
+// The channel has no timeout. A closed channel means the listener that sends on
+// it is gone, which is a shutdown in progress, so the loop waits for the stop
+// rather than spinning on a dead sender.
 pub fn webhook_loop(job: Job, engine: Arc<Engine>, wake: mpsc::Receiver<()>) {
     let stop = engine.stop_flag();
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.stopped() {
             return;
         }
-        match wake.recv_timeout(SLEEP_SLICE) {
+        match wake.recv() {
             Ok(()) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                thread::sleep(SLEEP_SLICE);
-                continue;
+            Err(_) => {
+                stop.wait();
+                return;
             }
         }
-        if stop.load(Ordering::SeqCst) {
+        if stop.stopped() {
             return;
         }
         engine.cycle(&job);
@@ -481,6 +480,16 @@ pub fn wake(table: &WakeTable, id: &str) -> bool {
     false
 }
 
+// Tell every webhook job to look again. Shutdown needs this: a job blocked on
+// its channel is waiting for a message, not for the stop flag, so the flag alone
+// never reaches it and joining the loop would block forever.
+pub fn wake_all(table: &WakeTable) {
+    let senders = table.lock().expect("wake table");
+    for (_, sender) in senders.iter() {
+        let _ = sender.send(());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +497,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::thread;
 
     struct Fixture {
         base: PathBuf,
@@ -965,9 +975,15 @@ mod tests {
         let handle = thread::spawn(move || job_loop(job, engine));
         thread::sleep(Duration::from_millis(300));
         assert_eq!(fixture.run_count(), 1);
-        stop.store(true, Ordering::SeqCst);
+        let stopped_at = Instant::now();
+        stop.stop();
         handle.join().expect("join");
         assert_eq!(fixture.run_count(), 1, "no run after stopping");
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(1),
+            "a waiting loop must exit at once, took {:?}",
+            stopped_at.elapsed()
+        );
     }
 
     #[test]
@@ -988,8 +1004,92 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(fixture.run_count(), 1, "a trigger runs one cycle");
-        stop.store(true, Ordering::SeqCst);
+        let stopped_at = Instant::now();
+        stop.stop();
         handle.join().expect("join");
         assert_eq!(fixture.run_count(), 1, "no run after stopping");
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(1),
+            "a waiting loop must exit at once, took {:?}",
+            stopped_at.elapsed()
+        );
+    }
+
+    // The failure this guards: a webhook loop blocked on its channel while the
+    // stop sets only the flag. Nothing will ever send on that channel, so the
+    // loop never looks at the flag and joining it at shutdown hangs forever.
+    // Waking every job at shutdown is what ends it.
+    #[test]
+    fn waking_a_webhook_loop_that_is_blocked_on_its_channel() {
+        let fixture = Fixture::new("wakeall");
+        let engine = Arc::new(fixture.engine());
+        let stop = engine.stop_flag();
+        let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        table.lock().expect("lock").push(("t".to_string(), tx));
+        let job = fixture.job(&["true"], 3);
+        let handle = thread::spawn(move || webhook_loop(job, engine, rx));
+        thread::sleep(Duration::from_millis(200));
+        let stopped_at = Instant::now();
+        stop.stop();
+        // Nothing has reached the loop yet, which is the state that used to hang.
+        thread::sleep(Duration::from_millis(100));
+        assert!(!handle.is_finished(), "it is still blocked on the channel");
+        wake_all(&table);
+        handle.join().expect("join");
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(2),
+            "a stopped webhook loop must exit, took {:?}",
+            stopped_at.elapsed()
+        );
+        assert_eq!(fixture.run_count(), 0, "no cycle from the shutdown wake");
+    }
+
+    // A webhook job whose listener is gone must not spin on the closed channel:
+    // it waits for the stop that closing implies. The failure mode is a thread
+    // burning a core while the daemon shuts down.
+    #[test]
+    fn a_webhook_loop_with_no_listener_waits_for_the_stop() {
+        let fixture = Fixture::new("deadchannel");
+        let engine = Arc::new(fixture.engine());
+        let stop = engine.stop_flag();
+        let (tx, rx) = mpsc::channel::<()>();
+        drop(tx);
+        let job = fixture.job(&["true"], 3);
+        let handle = thread::spawn(move || webhook_loop(job, engine, rx));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!handle.is_finished(), "it must be waiting, not spinning");
+        let stopped_at = Instant::now();
+        stop.stop();
+        handle.join().expect("join");
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            stopped_at.elapsed()
+        );
+        assert_eq!(fixture.run_count(), 0);
+    }
+
+    // The wait is minutes long, so a shutdown that had to wait it out would be
+    // minutes long too. What an idle poll costs in wakeups is not visible from
+    // here; scripts/idle-cost.sh measures that against the running binary.
+    #[test]
+    fn a_long_poll_interval_does_not_delay_a_shutdown() {
+        let fixture = Fixture::new("longpoll");
+        let engine = Arc::new(fixture.engine());
+        let stop = engine.stop_flag();
+        let mut job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
+        job.poll = Duration::from_secs(600);
+        let handle = thread::spawn(move || job_loop(job, engine));
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(fixture.run_count(), 1, "the first cycle ran");
+        let stopped_at = Instant::now();
+        stop.stop();
+        handle.join().expect("join");
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(1),
+            "600s of poll must not hold up a shutdown, took {:?}",
+            stopped_at.elapsed()
+        );
     }
 }

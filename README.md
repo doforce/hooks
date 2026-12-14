@@ -350,6 +350,11 @@ recorded commit logs `unchanged` and runs nothing.
   before doing anything else.
 - A poll job that has given up still polls, so a new commit starts it again. A
   webhook job that has given up runs again when the next webhook names a new tip.
+- An idle daemon sleeps. Nothing re-checks a timer to look at a shutdown flag:
+  a job waits on a condition variable until its interval is over, and the
+  webhook listener waits in `poll()` on its socket and the stop pipe. Measured
+  on this machine with one job configured: 60 wakeups a second and 0.45% of a
+  core before, no measurable CPU after. `SIGTERM` still lands in about 10 ms.
 - With `sync: "checkout"`, a directory already at the remote tip with no failed
   attempts behind it logs `unchanged` and skips the commands. This keeps a
   self-restarting deploy from running again after it stopped the daemon before
@@ -373,3 +378,8 @@ recorded commit logs `unchanged` and runs nothing.
 The suite builds real git repositories and runs real processes, because the parts
 that break are process groups, timeouts, paths, and dates. Set `HOOKSD_TEST_DIR`
 to move the scratch space off a small tmpfs.
+
+What a test cannot see is what an idle daemon costs. For that, run a binary and
+measure it:
+
+    .agents/skills/verify-hooksd/scripts/idle-cost.sh <pid> 20

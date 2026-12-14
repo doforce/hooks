@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# --foreground echoes one JSON line per event to stderr, which is what ends up in
+# --foreground echoes one CSV line per event to stderr, which is what ends up in
 # the journal. Without it only the lifecycle lines are visible there.
 ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.yaml serve 127.0.0.1:8931 --foreground
 StandardOutput=journal

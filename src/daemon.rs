@@ -250,6 +250,12 @@ impl Engine {
     }
 
     // Records are built field by field, so each call site states only what it knows.
+    //
+    // The file record and the console line carry different fields on purpose. The
+    // file is machine-read and keeps the commit ids, because a reader rebuilding
+    // history from it has nothing else to join on. The console is read by an
+    // operator asking "what ran, and where", so it names the job directory and
+    // drops the commit ids rather than spending a column on each.
     fn record(&self, job: &Job, state: &JobState, event: Event<'_>) {
         let mut fields = vec![
             ("ts".to_string(), Value::Num(now() as f64)),
@@ -257,6 +263,7 @@ impl Engine {
             ("event".to_string(), Value::Str(event.name.to_string())),
             ("attempt".to_string(), Value::Num(state.attempts as f64)),
             ("max_attempts".to_string(), Value::Num(job.max_attempts as f64)),
+            ("dir".to_string(), Value::Str(job.dir.display().to_string())),
         ];
         let mut push_str = |key: &str, value: Option<&str>| {
             if let Some(value) = value {
@@ -267,22 +274,50 @@ impl Engine {
         push_str("prev", event.previous);
         push_str("log", event.log);
         push_str("detail", event.detail);
-        if let Some(ms) = event.duration_ms {
-            fields.push(("duration_ms".to_string(), Value::Num(ms as f64)));
+        if let Some(seconds) = event.seconds {
+            fields.push(("duration_s".to_string(), Value::Num(seconds)));
         }
         if let Some(code) = event.code {
             fields.push(("code".to_string(), Value::Num(code as f64)));
         }
-        let record = Value::Map(fields);
         if self.verbose {
-            let mut line = String::new();
-            crate::value::write_json(&record, &mut line);
-            eprintln!("{}", line);
+            eprintln!("{}", console_line(now(), job, state, &event));
         }
-        if let Err(e) = self.events.append(&record) {
+        if let Err(e) = self.events.append(&Value::Map(fields)) {
             eprintln!("hooksd: {}: cannot write the event log: {}", job.id, e);
         }
     }
+}
+
+// One console event as a line of CSV, in the order an operator asks the questions:
+// when, which job, which directory, what happened, then the attempt count and
+// whatever else this event carries.
+//
+// Quoted because every one of these values can contain a comma: a directory can,
+// and a failure detail from git usually does.
+fn console_line(at: u64, job: &Job, state: &JobState, event: &Event<'_>) -> String {
+    let mut cells = vec![
+        crate::events::time_stamp(at),
+        job.id.clone(),
+        job.dir.display().to_string(),
+        event.name.to_string(),
+        state.attempts.to_string(),
+        job.max_attempts.to_string(),
+    ];
+    let mut push = |value: Option<String>| {
+        if let Some(value) = value {
+            cells.push(value);
+        }
+    };
+    push(event.seconds.map(|seconds| format!("{:.2}", seconds)));
+    push(event.code.map(|code| code.to_string()));
+    push(event.log.map(|log| log.to_string()));
+    push(event.detail.map(|detail| detail.to_string()));
+    cells
+        .iter()
+        .map(|cell| format!("\"{}\"", cell.replace('"', "\"\"")))
+        .collect::<Vec<String>>()
+        .join(",")
 }
 
 // What happened, named once so the log field set is easy to read.
@@ -294,7 +329,9 @@ pub struct Event<'a> {
     pub previous: Option<&'a str>,
     pub log: Option<&'a str>,
     pub detail: Option<&'a str>,
-    pub duration_ms: Option<u128>,
+    // Seconds, rounded to two decimals. Seconds rather than milliseconds because
+    // every number in this log is read by a person estimating how long a deploy takes.
+    pub seconds: Option<f64>,
     pub code: Option<i32>,
 }
 
@@ -306,7 +343,7 @@ impl<'a> Event<'a> {
             previous: None,
             log: None,
             detail: None,
-            duration_ms: None,
+            seconds: None,
             code: None,
         }
     }
@@ -331,8 +368,10 @@ impl<'a> Event<'a> {
         self
     }
 
+    // Rounded here rather than at each writer, so the console line and the event
+    // file cannot report two different durations for the same run.
     pub fn timing(mut self, duration: std::time::Duration) -> Event<'a> {
-        self.duration_ms = Some(duration.as_millis());
+        self.seconds = Some((duration.as_secs_f64() * 100.0).round() / 100.0);
         self
     }
 
@@ -688,6 +727,54 @@ mod tests {
         );
     }
 
+    // The console line is read by an operator who wants to know where a job runs.
+    // The commit ids are the one thing they never read from it, so it must not
+    // carry them; the event file still does, which is asserted below.
+    #[test]
+    fn the_console_line_names_the_directory_and_not_the_commit() {
+        let fixture = Fixture::new("console");
+        let engine = fixture.engine();
+        let job = fixture.job(&["true"], 3);
+        engine.cycle(&job);
+        let event = Event::new("success")
+            .sha("ed591aae28154b572c66fb15af6e2ae9a81e0bf7")
+            .previous(Some("c442f749dee7125150778b20cc0225a75a3bd328"))
+            .log("/var/log/hooksd/t/2023-11-14/221320-ed591aae.log")
+            .timing(Duration::from_millis(56_841));
+        let line = console_line(1_700_000_000, &job, &JobState::default(), &event);
+        let cells: Vec<&str> = line.split(',').collect();
+        // Local, so the expected value is whatever this host's zone says; the shape
+        // is what the assertion is about, plus that it is not a bare number.
+        let expected_time = format!("\"{}\"", crate::events::time_stamp(1_700_000_000));
+        assert_eq!(cells[0], expected_time, "a readable time, not a number");
+        assert!(cells[0].contains('-') && cells[0].contains(':'), "{}", cells[0]);
+        assert_eq!(cells[1], "\"t\"");
+        assert_eq!(cells[2], format!("\"{}\"", fixture.base.display()));
+        assert_eq!(cells[3], "\"success\"");
+        assert!(line.contains("\"56.84\""), "seconds to two decimals: {}", line);
+        assert_eq!(
+            event.seconds,
+            Some(56.84),
+            "the recorded duration is the one the console printed"
+        );
+        // The run log name embeds the commit, which is a path and not a field. What
+        // must not appear is a cell holding the commit itself.
+        for sha in ["ed591aae28154b572c66fb15af6e2ae9a81e0bf7", "c442f749dee7125150778b20cc0225a75a3bd328"] {
+            assert!(!cells.contains(&format!("\"{}\"", sha).as_str()), "no commit cell: {}", line);
+        }
+    }
+
+    // A comma in a directory or in git's complaint would otherwise shift every
+    // later column by one, which is how a CSV log becomes unreadable.
+    #[test]
+    fn a_comma_in_a_value_stays_inside_its_cell() {
+        let fixture = Fixture::new("csv");
+        let job = fixture.job(&["true"], 3);
+        let event = Event::new("failure").detail("remote said \"no, not today\"");
+        let line = console_line(1_700_000_000, &job, &JobState::default(), &event);
+        assert!(line.contains("\"remote said \"\"no, not today\"\"\""), "{}", line);
+    }
+
     #[test]
     fn a_success_event_names_the_commit_it_replaced() {
         // The failure this guards: prev was read after the state update, so every
@@ -711,6 +798,11 @@ mod tests {
         let second = &successes[1];
         let prev = second.get("prev").and_then(|v| v.as_str()).expect("prev");
         let sha = second.get("sha").and_then(|v| v.as_str()).expect("sha");
+        assert_eq!(
+            second.get("dir").and_then(|v| v.as_str()),
+            Some(fixture.base.display().to_string().as_str()),
+            "the event file records where the job runs"
+        );
         assert_eq!(prev, first, "prev must be the commit that was replaced");
         assert_ne!(prev, sha, "prev must not be the new commit");
     }

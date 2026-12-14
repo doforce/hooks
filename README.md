@@ -184,8 +184,26 @@ guessed at.
     hooksd --config /etc/hooksd/jobs.yaml serve       # also accept webhook hints
     hooksd --config /etc/hooksd/jobs.yaml serve 0.0.0.0:8931 --foreground
 
-`--foreground` also echoes events to stderr. Without it they go only to the
-JSONL file, which is what you want under systemd.
+`--foreground` also echoes events to stderr, one CSV line each. Without it they
+go only to the JSONL file, which is what you want under systemd.
+
+A console event answers "what ran, and where", so it names the job directory
+instead of the commits, and it is CSV rather than JSON because it is read by a
+person:
+
+    2026-12-14 20:17:57,"tinyllm","/srv/tinyllm","checkout","0","3"
+    2026-12-14 20:18:54,"tinyllm","/srv/tinyllm","success","0","3","56.84","/var/log/hooksd/tinyllm/2026-12-14/121757-ed591aae.log"
+
+The columns are time (local, matching the journal prefix in front of it), job,
+directory, event, attempts so far, maximum attempts, then whichever of
+`duration_s`, exit `code`, run `log` and `detail` this event carries. Every
+cell is quoted, because a directory or git's complaint can contain a comma.
+
+Directory is `jobs[].dir`, the resolved absolute path, so the line answers which
+checkout the run touched without a second lookup. The commit ids are left out
+here and kept in the event file, where they are the only way to join a record to
+a revision. File names and retention stay UTC, because those are keys that get
+compared and sorted.
 
 ## Log rotation
 
@@ -207,8 +225,13 @@ removed from older files, so one noisy job cannot force another's history out.
 An event record looks like this:
 
     {"ts":1797210307,"job":"site","event":"success","attempt":0,"max_attempts":3,
-     "sha":"5ef16654...","prev":"4c1a2b93...",
-     "log":"/srv/hooksd/logs/site/2023-11-14/221320-5ef16654.log","duration_ms":7085}
+     "dir":"/srv/site","sha":"5ef16654...","prev":"4c1a2b93...",
+     "log":"/srv/hooksd/logs/site/2023-11-14/221320-5ef16654.log","duration_s":7.09}
+
+`ts` is unix seconds and `duration_s` is seconds here, because this file is read
+by a program. The console line carries the same facts as a local timestamp and a
+two-decimal duration, because that one is read by a person. Both durations are
+rounded to two decimals at the point they are measured, so the two never disagree.
 
 `event` is one of `success`, `failure`, `timeout`, `gave_up`, `checkout`, `checkout_failed`, `probe_error`, `branch_gone`, `run_failed`.
 

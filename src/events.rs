@@ -194,6 +194,76 @@ pub fn clock_stamp(unix_seconds: u64) -> String {
     format!("{:02}{:02}{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
+// YYYY-MM-DD HH:mm:ss in the host's local time, for lines a human reads directly.
+//
+// Local, not UTC, because the console line appears in a journal whose own prefix
+// is local. Two clocks eight hours apart on one line reads as a bug in this
+// program, and the reader would be right to think so.
+//
+// File names and retention stay UTC (see day_stamp): those are keys that get
+// compared and sorted, and a name that shifted with the host timezone would
+// reorder one day's logs against another's.
+pub fn time_stamp(unix_seconds: u64) -> String {
+    time_stamp_at(unix_seconds, local_offset(unix_seconds))
+}
+
+// The civil conversion on its own, so the arithmetic is assertable without
+// depending on the host's timezone.
+fn time_stamp_at(unix_seconds: u64, offset_seconds: i64) -> String {
+    let local = unix_seconds as i64 + offset_seconds;
+    let days = local.div_euclid(SECONDS_PER_DAY as i64);
+    let secs = local.rem_euclid(SECONDS_PER_DAY as i64) as u64;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year,
+        month,
+        day,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+// How far the host's wall clock is from UTC at this instant, daylight saving
+// included.
+//
+// std has no timezone database and a zone table is not worth a crate, but the C
+// library this process already links against has one. Only the nine int fields
+// of struct tm are read, because those are the ones glibc and musl agree on; the
+// offset is then derived by converting the broken-down time back, rather than
+// trusting whatever follows those fields on this platform.
+fn local_offset(unix_seconds: u64) -> i64 {
+    #[repr(C)]
+    struct Tm {
+        sec: i32,
+        min: i32,
+        hour: i32,
+        mday: i32,
+        mon: i32,
+        year: i32,
+        wday: i32,
+        yday: i32,
+        isdst: i32,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+    }
+    let time = unix_seconds as i64;
+    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0 };
+    // A null return means the library could not convert it; UTC is the fallback,
+    // because a plainly labelled UTC time beats a guess.
+    if unsafe { localtime_r(&time, &mut tm) }.is_null() {
+        return 0;
+    }
+    let days = days_from_civil(tm.year as i64 + 1900, tm.mon as u32 + 1, tm.mday as u32);
+    let local = days * SECONDS_PER_DAY as i64
+        + tm.hour as i64 * 3600
+        + tm.min as i64 * 60
+        + tm.sec as i64;
+    local - time
+}
+
 fn parse_day_stamp(text: &str) -> Option<(i64, u32, u32)> {
     let mut parts = text.split('-');
     let year = parts.next()?.parse::<i64>().ok()?;
@@ -203,6 +273,17 @@ fn parse_day_stamp(text: &str) -> Option<(i64, u32, u32)> {
         return None;
     }
     Some((year, month, day))
+}
+
+// The inverse of civil_from_days, needed to read a struct tm back into an instant.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 // Howard Hinnant's days-to-civil algorithm, which avoids needing a date library.
@@ -237,6 +318,39 @@ mod tests {
         assert_eq!(day_stamp(951_782_400), "2000-02-29");
         assert_eq!(day_stamp(951_868_800), "2000-03-01");
         assert_eq!(day_stamp(1_700_000_000), "2023-11-14");
+    }
+
+    #[test]
+    fn time_stamp_is_readable_and_shifts_with_the_offset() {
+        assert_eq!(time_stamp_at(0, 0), "1970-01-01 00:00:00");
+        assert_eq!(time_stamp_at(86_399, 0), "1970-01-01 23:59:59");
+        assert_eq!(time_stamp_at(BASE, 0), "2023-11-14 22:13:20");
+        assert_eq!(time_stamp_at(BASE, 8 * 3600), "2023-11-15 06:13:20");
+        // A negative offset has to cross back over midnight, not underflow.
+        assert_eq!(time_stamp_at(86_400, -3600), "1970-01-01 23:00:00");
+    }
+
+    // The two civil conversions are inverses, which is what lets the offset be
+    // derived from a struct tm instead of a platform-specific field.
+    #[test]
+    fn days_round_trip_through_civil_time() {
+        for days in [-1_000_000i64, -719_468, 0, 1, 11_016, 20_801, 2_932_896] {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(days_from_civil(year, month, day), days, "{}-{}-{}", year, month, day);
+        }
+    }
+
+    // The C library is trusted for the zone, not for the layout: a wrong struct
+    // would put the local time somewhere no real zone is.
+    #[test]
+    fn the_local_time_is_a_real_zone_offset() {
+        let now = crate::state::now();
+        let offset = local_offset(now);
+        assert!(offset % 900 == 0, "no zone is off by a fraction of a quarter hour: {}", offset);
+        assert!((-12 * 3600..=14 * 3600).contains(&offset), "offset {} is not a real zone", offset);
+        let rendered = time_stamp(now);
+        assert_eq!(rendered.len(), 19, "{}", rendered);
+        assert_eq!(rendered.as_bytes()[10], b' ');
     }
 
     #[test]

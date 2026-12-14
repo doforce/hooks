@@ -102,8 +102,9 @@ Stable handles to drive on, all of them user-visible output rather than internal
 - Config plan lines: `config ok: N job(s)`, `state: <path>`, `logs:  <path>`.
 - Cycle results per job: `Ran(Success { .. })`, `Unchanged at <sha>`, `GaveUp`,
   `ProbeError(..)`, `Gone`, `Skipped`.
-- Events, one JSON object per line on stderr with `--foreground` and in
-  `<log_dir>/events/<date>.jsonl`, each carrying `job` and `event` fields.
+- Events, one CSV line per event on stderr with `--foreground` and one JSON
+  object per line in `<log_dir>/events/<date>.jsonl`, each carrying `job`,
+  `dir` and `event` fields.
 - HTTP status from the webhook: `202` for a known job, `404` otherwise.
 
 Prefer asserting on those over exit codes alone, since exit 2 is a config

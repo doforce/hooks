@@ -256,7 +256,7 @@ ADDR=${REQUESTED_ADDR:-127.0.0.1:8931}
 		"" \
 		"[Service]" \
 		"Type=simple" \
-		"# --foreground echoes one JSON line per event to stderr, so events reach" \
+		"# --foreground echoes one CSV line per event to stderr, so events reach" \
 		"# the journal. Without it only lifecycle messages are visible there." \
 		"ExecStart=$BIN_PATH --config $CONF_PATH serve $ADDR --foreground" \
 		"StandardOutput=journal" \

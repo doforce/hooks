@@ -1,22 +1,26 @@
 [Unit]
-Description=hooksd git branch watcher
+Description=hooksd: run commands when a watched git branch moves
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.yaml serve 127.0.0.1:8931
+# --foreground echoes one JSON line per event to stderr, which is what ends up in
+# the journal. Without it only the lifecycle lines are visible there.
+ExecStart=/usr/local/bin/hooksd --config /etc/hooksd/jobs.yaml serve 127.0.0.1:8931 --foreground
+StandardOutput=journal
+StandardError=journal
 Restart=on-failure
 RestartSec=5
-# The daemon writes only under state_dir, which the config names.
-ReadWritePaths=/etc/hooksd /var/lib/hooksd /srv
-ProtectSystem=strict
-ProtectHome=read-only
-NoNewPrivileges=true
-PrivateTmp=true
-# A shutdown takes the process group of every run in flight with it.
+# A run gets its own process group. TERM goes to the daemon only, so it can shut
+# those groups down itself; systemd KILLs whatever is left after the timeout.
 KillMode=mixed
 TimeoutStopSec=30
+# No ProtectSystem=strict here on purpose. It would make everything outside a
+# fixed list read-only, and this unit cannot know the dirs your config names, so
+# checkouts and builds would fail in ways that look like your commands are wrong.
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

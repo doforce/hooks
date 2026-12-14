@@ -11,10 +11,61 @@ it fully processed, and runs the commands in that directory when the two differ.
 A command that succeeds marks the commit as done. A command that fails is retried,
 and after max_attempts the job gives up until the branch moves again.
 
-## Install
+## Install as a systemd service
+
+On a machine with systemd, `run.sh` does the whole thing: builds the release
+binary, installs it and a generated unit, enables it so it comes back after a
+reboot, and starts it.
+
+    sudo ./run.sh                 # deploy or redeploy, then restart
+    sudo ./run.sh start           # start it
+    sudo ./run.sh stop            # stop it
+    sudo ./run.sh restart         # stop then start
+    sudo ./run.sh status          # whether it runs, plus the last journal lines
+    sudo ./run.sh logs            # follow journalctl
+    sudo ./run.sh -r              # uninstall: stop, disable, remove unit and binary
+
+Re-running `run.sh` rebuilds from src/, so what the service runs is always
+the current source. Options:
+
+| flag | meaning |
+| --- | --- |
+| `-c, --config <path>` | install this config instead of keeping the current one |
+| `--addr <addr>` | webhook address, default `127.0.0.1:8931` |
+| `-n, --no-start` | deploy and enable without starting now |
+| `--user <name>` | run the service as this user instead of root |
+
+The order matters and is the point: the build runs first, then the config is
+checked with the binary that is about to run it, and only then is the service
+touched. A build failure or a config this build cannot parse leaves the running
+daemon exactly as it was, so a bad deploy cannot take the service down.
+
+A config passed with `--config` is checked before it is moved into place,
+for the same reason. An already installed `/etc/hooksd/jobs.yaml` is never
+overwritten without `-c`, so redeploying does not revert your edits.
+
+The first run, with no config installed, seeds `/etc/hooksd/jobs.yaml` from
+the example and stops there without starting, because the example points at
+paths that do not exist yet. Edit it and run `sudo ./run.sh start`. Give
+it an absolute `state_dir` if you are not sure: without one it lands under
+the config file's directory.
+
+Uninstalling keeps the config, the state directory and the logs. Deleting a file
+you hand-edited is not a guess a script should make.
+
+### By hand
 
     cargo build --release
     install -m 0755 target/release/hooksd /usr/local/bin/
+    cp examples/hooksd.service /etc/systemd/system/
+    systemctl enable --now hooksd
+
+The unit in `examples/` is the same one the script generates. It passes
+`--foreground`, which echoes one JSON line per event to stderr so events show
+up in `journalctl -u hooksd`. It also deliberately omits
+`ProtectSystem=strict`: that would make everything outside a fixed list
+read-only, and the unit cannot know which directories your config names, so
+checkouts and builds would fail as if your commands were wrong.
 
 ## Configure
 

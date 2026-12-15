@@ -4,7 +4,7 @@
 #   scaffold-remote.sh <base-dir> [branch ...]
 #
 # Creates:
-#   <base-dir>/origin.git     bare repo, the "remote" hooksd will poll
+#   <base-dir>/origin.git     bare repo, the "remote" hooksd will read
 #   <base-dir>/work           a clone, committed to and pushed from
 #   <base-dir>/site           an empty dir to use as a job's dir
 #

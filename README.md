@@ -5,28 +5,25 @@ third-party crates, and no runtime dependency beyond git and /bin/sh.
 
 ## What it does
 
-Each job names a repository, a branch, a directory, and one or more commands. Each
-job also chooses one mode: `poll` jobs are checked on a timer, while `webhook` jobs
-are never polled and run only when an authenticated webhook names them. The daemon
-asks git for the branch's current commit, compares it with the last commit it
-fully processed, and runs the commands in that directory when the two differ.
+Each job names a repository, a branch, a directory, and one or more commands. A
+job runs only when an authenticated webhook names it. The daemon asks git for the
+branch's current commit, compares it with the last commit it fully processed, and
+runs the commands in that directory when the two differ.
 A command that succeeds marks the commit as done. A command that fails is retried,
 and after max_attempts the job gives up until the branch moves again.
 
 ## How it decides
 
-One poll is one `git ls-remote` against the remote, and the sha it returns is
-compared with the sha recorded in `state/`. Poll jobs pay that cost on their
-interval; webhook jobs pay it only when a valid webhook arrives. Nothing else
-decides anything, which is why even a valid webhook cannot cause a deploy on its
-own.
+One check is one `git ls-remote` against the remote, and the sha it returns is
+compared with the sha recorded in `state/`. A job pays that cost only when a
+valid webhook arrives. Nothing else decides anything, which is why even a valid
+webhook cannot cause a deploy on its own.
 
     git ls-remote --heads <url> refs/heads/<branch>
 
 Measured on this machine: 5 ms against a local bare repository and about 1.2 s
-against GitHub, where TLS dominates and the payload is irrelevant. That is the
-reason polling is the design rather than batching: N branches cost N
-handshakes, and no amount of request merging changes that.
+against GitHub, where TLS dominates and the payload is irrelevant. Each webhook
+check costs one handshake; N jobs never share one.
 
 git answers for a branch that is not there with exit code 0 and no output, so
 the program distinguishes three outcomes, not two: a sha, gone, or unreadable.
@@ -35,7 +32,7 @@ the program distinguishes three outcomes, not two: a sha, gone, or unreadable.
 | --- | --- |
 | a sha | compare with `acked`, run only when it differs |
 | gone | log `branch_gone`, keep `acked`, so a delete and re-create is a change |
-| unreadable | log `probe_error`, retry sooner, never count against `max_attempts` |
+| unreadable | log `probe_error`, never count against `max_attempts` |
 
 Commands run through `/bin/sh` in the job's directory, each in its own process
 group, so a timeout or a shutdown takes background children with it.
@@ -145,10 +142,7 @@ working directory.
         branch: main
         dir: /srv/site
         sync: checkout
-        mode: poll
-        poll: 30
         timeout: 600
-        retry: 60
         max_attempts: 3
         run:
           - npm ci
@@ -160,7 +154,6 @@ working directory.
         branch: release
         dir: /srv/docs
         sync: checkout
-        mode: webhook
         run: "make publish"
 
 `run` takes a string or a list. Commands run in order through /bin/sh, with the
@@ -177,9 +170,8 @@ rest of the run.
 | `jobs` | required | list of jobs |
 
 The webhook secret is not a config key. Set `HOOKS_SECRET` in the environment.
-A config with any `mode: webhook` job refuses to start when `HOOKS_SECRET` is
-missing or blank. A `webhook_secret` key in the file is rejected as an unknown
-key.
+The daemon refuses to start when `HOOKS_SECRET` is missing or blank. A
+`webhook_secret` key in the file is rejected as an unknown key.
 
 Per job:
 
@@ -192,16 +184,10 @@ Per job:
 | `run` | required | string or list of shell commands |
 | `sync` | `"run"` | `"run"` leaves the directory alone, `"checkout"` checks out `branch` in it and fast-forwards it |
 | `clean` | `false` | with `sync: "checkout"`, run `git clean -qxdf` first. Deletes files |
-| `mode` | `"poll"` | `"poll"` checks on a timer, `"webhook"` waits for an authenticated webhook |
-| `poll` | `60` | poll mode only: seconds between checks, minimum 5 |
 | `timeout` | `1800` | seconds a run may take before its process group is killed |
-| `retry` | `30` | poll mode only: seconds to wait after a failed run |
 | `max_attempts` | `5` | failed attempts per commit before giving up |
 | `keep_run_logs` | from config | override the run-log retention for this job |
 | `keep_event_logs` | from config | override the event retention for this job |
-
-`poll` and `retry` may not be set on a webhook job, because it has no timer
-to use them.
 
 Unknown keys are an error, so a typo cannot silently do nothing.
 
@@ -213,13 +199,9 @@ tabs are rejected, and the others are read as ordinary text rather than expanded
 ## Run
 
     hooksd --config /etc/hooksd/jobs.yaml --check     # validate, print the plan
-    hooksd --config /etc/hooksd/jobs.yaml --once      # one pass over poll jobs, then exit
-    hooksd --config /etc/hooksd/jobs.yaml             # poll poll-mode jobs forever
+    hooksd --config /etc/hooksd/jobs.yaml             # serve webhooks on 127.0.0.1:8931
     hooksd --config /etc/hooksd/jobs.yaml serve       # run all jobs, accept webhooks
     hooksd --config /etc/hooksd/jobs.yaml serve 0.0.0.0:8931 --foreground
-
-A config with a webhook-mode job needs `serve`; plain `watch` refuses it because
-no listener would ever trigger that job. `--once` skips webhook jobs.
 
 `--foreground` also echoes events to stderr, one CSV line each. Without it they
 go only to the JSONL file.
@@ -284,9 +266,8 @@ because a command may move the checkout itself.
 
 ## Webhooks
 
-Webhook-mode jobs are not polled and get no polling thread. With `serve`, a request
-to `http://host:port/hook/<id>` wakes that job to check its remote. Poll-mode jobs
-reject webhooks.
+Jobs get no polling thread. A request to `http://host:port/hook/<id>` wakes that
+job to check its remote.
 
 The shared secret comes from the `HOOKS_SECRET` environment variable. The
 endpoint accepts `GET` and `POST`; any other method answers `405 Method Not
@@ -303,9 +284,9 @@ present one of these credentials:
 
 Any one matching credential authenticates the request.
 
-A missing or wrong credential answers `401 Unauthorized`; an unknown id or a
-poll-mode job answers `404 Not Found`; a known webhook job answers
-`202 Accepted`. A malformed or incomplete request answers `400 Bad Request`,
+A missing or wrong credential answers `401 Unauthorized`; an unknown id
+answers `404 Not Found`; a known job answers `202 Accepted`. A malformed or
+incomplete request answers `400 Bad Request`,
 headers over 16 KiB answer `431 Request Header Fields Too Large`, and a
 GitHub-signed body declaring more than 25 MiB answers `413 Payload Too Large`.
 Those are every answer the endpoint gives; the `Status` type in the source is
@@ -361,8 +342,7 @@ A webhook that arrives while the branch is still at the recorded commit logs
   successful exit takes background children down with it. A daemon killed with
   -9 leaves a `running/` record behind, and the next start kills that group
   before doing anything else.
-- A poll job that has given up still polls, so a new commit starts it again. A
-  webhook job that has given up runs again when the next webhook names a new tip.
+- A job that has given up runs again when the next webhook names a new tip.
 - An idle daemon sleeps on its sockets and condition variables rather than on a
   timer, so it costs no measurable CPU and `SIGTERM` lands in milliseconds.
 - With `sync: "checkout"`, a directory already at the remote tip with no failed

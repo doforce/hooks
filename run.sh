@@ -13,7 +13,7 @@
 # always what is in src/. Options:
 #
 #   -c, --config <path>   config to install (default: the installed one)
-#   --addr <addr>         webhook address, default 127.0.0.1:8931
+#   --addr <addr>         listener address, default 127.0.0.1:8931
 #   -n, --no-start        deploy without starting now
 #   --user <name>         run the service as this user instead of root
 #
@@ -270,7 +270,7 @@ ADDR=${REQUESTED_ADDR:-127.0.0.1:8931}
 		"# --foreground echoes one CSV line per event to stderr, so events reach" \
 		"# the journal. Without it only lifecycle messages are visible there." \
 		"ExecStart=$BIN_PATH --config $CONF_PATH serve $ADDR --foreground" \
-		"# Webhook jobs read HOOKS_SECRET from here. Keep this file mode 0600." \
+		"# Jobs read HOOKS_SECRET from here. Keep this file mode 0600." \
 		"EnvironmentFile=-$ENV_PATH" \
 		"StandardOutput=journal" \
 		"StandardError=journal" \

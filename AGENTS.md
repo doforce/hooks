@@ -8,7 +8,8 @@ layout: that is a free choice, the behaviour is not.
 ## What it must do
 
 Watch a set of remote git branches. For each one, notice when its tip commit
-changes and run the configured commands in the configured directory.
+changes and run the configured commands in the configured directory. A job is
+checked only when an authenticated webhook names it.
 
 - One job per branch. A job never runs beside itself; different jobs never wait
   on each other.
@@ -53,12 +54,12 @@ successful exit has to take background children with it. A child that outlives
 its run leaves two of them running the same deployment next time.
 
 **Waiting has to be interruptible.** A shutdown must be noticed while a job is
-sleeping through a long poll, not after it finishes. Blocking on an event is what
-keeps shutdown to milliseconds when a poll interval is minutes.
+blocked waiting for a webhook, not after one arrives. Blocking on an event is
+what keeps shutdown to milliseconds when the wait is arbitrary.
 
 **A wait blocks on an event; it does not re-check a flag on a timer.** Every
-thread that has nothing to do must be asleep in a condition variable, or in
-`poll()` on the stop pipe. Slicing a sleep to look at the stop flag is how
+thread that has nothing to do must be asleep in a condition variable, a channel,
+or in `poll()` on the stop pipe. Slicing a sleep to look at the stop flag is how
 shutdown latency was solved before, and it costs a fixed share of a core on an
 idle machine, forever, per job. Measured on this machine: 60 wakeups a second and
 0.45% of a core with nothing to watch, against 0 and unmeasurable once the waits
@@ -73,10 +74,9 @@ job's directory, so a path that resolves correctly at startup can point
 somewhere else at run time. Two paths are compared for overlap only after
 symlinks are resolved, or the overlap is missed.
 
-**A job has exactly one trigger mode.** Poll jobs own a polling thread and are
-never triggered by webhooks. Webhook jobs own no polling timer, are not probed at
-startup, and run only when a webhook names them. Running both modes for one job
-wastes probes and makes behaviour depend on which trigger arrives first.
+**A job is probed only when a webhook names it.** No job owns a timer, and
+nothing is probed at startup. A second trigger source would make behaviour
+depend on which trigger arrives first.
 
 **The webhook is an authenticated hint, and its body is meaningless.** The
 endpoint accepts `GET` and `POST`; other methods answer `405`, and neither
@@ -85,9 +85,10 @@ method requires a content type. A request must present a credential from the
 variable: the `k` query parameter (URL percent-decoded, literal `+` kept),
 `X-Webhook-Secret`, `Authorization: Bearer`, or GitHub's
 `X-Hub-Signature-256` HMAC over a `POST`'s raw body. Any one matching
-credential authenticates. A config with any webhook job requires a non-empty
-`HOOKS_SECRET`; startup refuses it otherwise, and `webhook_secret` in jobs.yaml
-is an unknown key. The body is read only to verify the GitHub signature, never
+credential authenticates. Every job is triggered by webhook, so a config
+requires a non-empty `HOOKS_SECRET`; startup refuses it otherwise, and
+`webhook_secret` in jobs.yaml is an unknown key. The body is read only to verify
+the GitHub signature, never
 to decide what work to do. Every request attempt logs one console line naming
 the client, method, path without its query string, and response status; the query
 string is never logged because it may carry the secret. The client address is
@@ -110,7 +111,7 @@ the next update resets them out of reach and only the reflog still has them.
 **An update never strands a commit.** A local branch holding commits the remote
 lacks stops the update and says so. Moving the branch would orphan them, and
 merging them would need a definition of a conflicted deploy plus a merge commit
-the next poll cannot reproduce. Refusing is the one answer that loses nothing.
+the next update cannot reproduce. Refusing is the one answer that loses nothing.
 
 **Cleanup must not reach the program's own files.** Cleaning a working directory
 deletes every untracked file, ignored ones included, while the program keeps

@@ -58,7 +58,7 @@ pub fn update(job: &Job, sha: &str, clean: bool) -> Result<bool, String> {
     // tip would make those commits unreachable except through the reflog, which is
     // the state this function exists to avoid, so refuse instead. Merging them
     // would be a different program: it has to decide what a conflicted deploy
-    // means, and it would leave a merge commit the next poll cannot reproduce.
+    // means, and it would leave a merge commit the next update cannot reproduce.
     let local = read_branch(job, &job.branch);
     if let Some(local) = local.as_deref() {
         if local != target && !is_ancestor(job, local, &target)? {
@@ -176,7 +176,7 @@ fn git(job: &Job, args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Mode, Sync};
+    use crate::config::Sync;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -220,11 +220,8 @@ mod tests {
                 branch: "main".to_string(),
                 dir: self.dir.clone(),
                 sync: Sync::Checkout { clean },
-                mode: Mode::Poll,
                 commands: vec!["true".to_string()],
-                poll: Duration::from_secs(5),
                 timeout: Duration::from_secs(60),
-                retry: Duration::from_secs(1),
                 max_attempts: 3,
                 keep_run_logs: None,
                 keep_event_logs: None,

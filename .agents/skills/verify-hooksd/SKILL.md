@@ -19,6 +19,7 @@ Scripts in `scripts/` take explicit arguments and can be run directly:
 | `scaffold-remote.sh <base-dir> [branch...]` | throwaway bare remote, a clone, and an empty job dir |
 | `push-change.sh <base-dir> [content]` | commit and push a change, print the new sha |
 | `start-daemon.sh <base-dir> [addr]` | start `serve --foreground` in the background, wait until watching, print pid |
+| `hook.sh <base-dir> [job-id]` | send an authenticated webhook and print the status line |
 | `doctor.sh <base-dir> [pid]` | read-only "is this instance worth driving" check |
 | `stop-daemon.sh <pid>` | TERM, wait, report |
 | `idle-cost.sh <pid> [seconds]` | CPU and wakeups of a running daemon |
@@ -40,15 +41,12 @@ Modes:
 | mode | behaviour |
 | --- | --- |
 | `--config F --check` | validate and print the plan, change nothing |
-| `--config F --once` | run poll jobs once and exit |
-| `--config F watch` | poll forever |
-| `--config F serve [addr]` | run jobs and serve webhooks |
+| `--config F serve [addr]` | run jobs and serve webhooks (the default) |
 
-`--once` is the default for proofs: it has a definite end, and a second call
-proves the recorded commit is honoured. For long-running drives use
+Every proof drives `serve`: a job does nothing until a webhook names it. Use
 `pid=$(scripts/start-daemon.sh "$base" 127.0.0.1:8931)`. It waits for the
 `watching` log line rather than a pid, and `--foreground` puts events on
-stderr.
+stderr. A `--check` run proves the plan and nothing else.
 
 ## Doctor
 
@@ -74,18 +72,22 @@ Shape of one drive (see `examples/jobs.yaml` for every config key):
         branch: main
         dir: $base/site
         sync: checkout
-        mode: poll
-        poll: 5
         run: "git rev-parse HEAD > deployed.txt"
     YAML
     scripts/doctor.sh "$base"
     ./target/release/hooksd --config "$base/jobs.yaml" --check
-    ./target/release/hooksd --config "$base/jobs.yaml" --once
-    ./target/release/hooksd --config "$base/jobs.yaml" --once
+    pid=$(scripts/start-daemon.sh "$base" 127.0.0.1:8931)
+    scripts/hook.sh "$base" site
+    scripts/hook.sh "$base" site
 
-Assert on user-visible output: the config plan, the per-job cycle result on
-stdout, the HTTP status for a webhook, the side effect (files written, commit
-checked out), and the matching event log line.
+The second hook proves the recorded commit is honoured: it answers `202`
+either way, the event log carries one `success` and then one `unchanged`, and
+`deployed.txt` is written once. A `push-change.sh` call between the two makes
+the second hook run the commands again.
+
+Assert on user-visible output: the config plan, the HTTP status for a webhook,
+the side effect (files written, commit checked out), and the matching event log
+line.
 
 ## Evidence
 

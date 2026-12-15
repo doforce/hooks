@@ -303,7 +303,7 @@ fn handle(
     if on_hint(&id) {
         respond(stream, target, log, Status::Accepted, "checking\n")
     } else {
-        respond(stream, target, log, Status::NotFound, "unknown job or not a webhook job\n")
+        respond(stream, target, log, Status::NotFound, "unknown job\n")
     }
 }
 

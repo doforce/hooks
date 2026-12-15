@@ -4,7 +4,7 @@ log_dir: logs
 # Run output is kept this many days; a job may override both values.
 keep_run_logs: 30
 keep_event_logs: 90
-# A config with any mode: webhook job needs HOOKS_SECRET in the environment.
+# Every job is triggered by webhook, so HOOKS_SECRET must be in the environment.
 # Do not put the secret in this file.
 
 jobs:
@@ -14,10 +14,7 @@ jobs:
     dir: /srv/site
     sync: checkout
     clean: false
-    mode: poll
-    poll: 30
     timeout: 600
-    retry: 60
     max_attempts: 3
     keep_run_logs: 7
     run:
@@ -30,5 +27,4 @@ jobs:
     branch: release
     dir: /srv/docs
     sync: checkout
-    mode: webhook
     run: "make publish"

@@ -69,27 +69,17 @@ fn run(options: cli::Cli) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let secret =
-        match config::webhook_secret_for(&config.jobs, std::env::var(config::SECRET_ENV).ok()) {
-            Ok(secret) => secret,
-            Err(message) => {
-                eprintln!("hooksd: {}", message);
-                return ExitCode::from(2);
-            }
-        };
+    let secret = match config::webhook_secret(std::env::var(config::SECRET_ENV).ok()) {
+        Ok(secret) => secret,
+        Err(message) => {
+            eprintln!("hooksd: {}", message);
+            return ExitCode::from(2);
+        }
+    };
 
     if options.mode == cli::Mode::Check {
         report(&config);
         return ExitCode::SUCCESS;
-    }
-
-    if options.mode == cli::Mode::Watch
-        && config.jobs.iter().any(|job| job.mode == config::Mode::Webhook)
-    {
-        eprintln!(
-            "hooksd: config has webhook-mode job(s); start with \"serve [addr]\" so they can receive webhooks"
-        );
-        return ExitCode::from(2);
     }
 
     if let Err(message) = lock_instance(&config.state_dir) {
@@ -124,23 +114,7 @@ fn run(options: cli::Cli) -> ExitCode {
     engine.prune_logs(&retention(&config), config.keep_event_logs);
 
     let code = match options.mode.clone() {
-        cli::Mode::Once => {
-            for job in &config.jobs {
-                if job.mode == config::Mode::Webhook {
-                    println!("{}: skipped (webhook mode)", job.id);
-                    continue;
-                }
-                let cycle = engine.cycle(job);
-                let at = match &cycle.sha {
-                    Some(sha) => format!(" at {}", probe::short(sha)),
-                    None => String::new(),
-                };
-                println!("{}: {:?}{}", job.id, cycle.action, at);
-            }
-            ExitCode::SUCCESS
-        }
-        cli::Mode::Watch => watch(&config, engine, None, None),
-        cli::Mode::Serve(addr) => watch(&config, engine, Some(addr), secret),
+        cli::Mode::Serve(addr) => serve_loop(&config, engine, addr, secret),
         cli::Mode::Check => unreachable!("check returns above"),
     };
     code
@@ -159,57 +133,36 @@ fn retention(config: &config::Config) -> Vec<rotation::JobRetention> {
         .collect()
 }
 
-fn watch(
+fn serve_loop(
     config: &config::Config,
     engine: Arc<daemon::Engine>,
-    addr: Option<String>,
-    secret: Option<String>,
+    addr: String,
+    secret: String,
 ) -> ExitCode {
     let stop = engine.stop_flag();
     let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
     let mut loops = Vec::new();
-    let mut poll_jobs = 0usize;
-    let mut webhook_jobs = 0usize;
 
     for job in &config.jobs {
-        match job.mode {
-            config::Mode::Poll => {
-                poll_jobs += 1;
-                let engine = engine.clone();
-                let job = job.clone();
-                loops.push(thread::spawn(move || daemon::job_loop(job, engine)));
-            }
-            config::Mode::Webhook => {
-                webhook_jobs += 1;
-                let (tx, rx) = mpsc::channel();
-                table.lock().expect("wake table").push((job.id.clone(), tx));
-                let engine = engine.clone();
-                let job = job.clone();
-                loops.push(thread::spawn(move || daemon::webhook_loop(job, engine, rx)));
-            }
-        }
+        let (tx, rx) = mpsc::channel();
+        table.lock().expect("wake table").push((job.id.clone(), tx));
+        let engine = engine.clone();
+        let job = job.clone();
+        loops.push(thread::spawn(move || daemon::job_loop(job, engine, rx)));
     }
-    eprintln!(
-        "hooksd: watching {} job(s) ({} poll, {} webhook)",
-        config.jobs.len(),
-        poll_jobs,
-        webhook_jobs
-    );
+    eprintln!("hooksd: watching {} job(s) (webhook)", config.jobs.len());
 
     let hint_table = table.clone();
     let on_hint: Arc<dyn Fn(&str) -> bool + Send + Sync> =
         Arc::new(move |id: &str| daemon::wake(&hint_table, id));
 
     let trusted = config.webhook_trusted_proxies.clone();
-    let server = addr.map(|addr| {
-        let stop = stop.clone();
-        let secret = secret.unwrap_or_default();
-        thread::spawn(move || {
-            if let Err(e) = webhook::serve(&addr, stop, secret, trusted, on_hint) {
-                eprintln!("hooksd: webhook listener failed: {}", e);
-                std::process::exit(1);
-            }
-        })
+    let stop_for_server = stop.clone();
+    let server = thread::spawn(move || {
+        if let Err(e) = webhook::serve(&addr, stop_for_server, secret, trusted, on_hint) {
+            eprintln!("hooksd: webhook listener failed: {}", e);
+            std::process::exit(1);
+        }
     });
 
     // Housekeeping loop: prune once a day, when the calendar date changes. It
@@ -237,17 +190,15 @@ fn watch(
         });
     }
 
-    // The stop event wakes the poll loops and the listener. A webhook loop is
-    // blocked on its channel, which the stop event cannot reach, so send it the
-    // one message that makes it look at the flag.
+    // The stop event wakes the listener. A job loop is blocked on its channel,
+    // which the stop event cannot reach, so send it the one message that makes
+    // it look at the flag.
     stop.wait();
     daemon::wake_all(&table);
     for handle in loops {
         let _ = handle.join();
     }
-    if let Some(server) = server {
-        let _ = server.join();
-    }
+    let _ = server.join();
     eprintln!("hooksd: stopped");
     ExitCode::SUCCESS
 }
@@ -406,21 +357,14 @@ fn report(config: &config::Config) {
             config::Sync::Checkout { clean: true } => "checkout+clean",
             config::Sync::Checkout { clean: false } => "checkout",
         };
-        let trigger = match job.mode {
-            config::Mode::Poll => {
-                format!("mode poll, poll {}s, retry {}s", job.poll.as_secs(), job.retry.as_secs())
-            }
-            config::Mode::Webhook => "mode webhook".to_string(),
-        };
         println!(
-            "{}: {} {} [{}] -> {} ({} command(s), {}, attempts {})",
+            "{}: {} {} [{}] -> {} ({} command(s), mode webhook, attempts {})",
             job.id,
             job.url,
             job.refname(),
             sync,
             job.dir.display(),
             job.commands.len(),
-            trigger,
             job.max_attempts
         );
     }
@@ -442,11 +386,8 @@ mod tests {
             branch: "main".to_string(),
             dir: dir.to_path_buf(),
             sync: Sync::Run,
-            mode: config::Mode::Poll,
             commands: vec!["true".to_string()],
-            poll: std::time::Duration::from_secs(60),
             timeout: std::time::Duration::from_secs(1800),
-            retry: std::time::Duration::from_secs(30),
             max_attempts: 5,
             keep_run_logs: None,
             keep_event_logs: None,

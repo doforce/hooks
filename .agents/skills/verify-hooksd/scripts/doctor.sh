@@ -62,7 +62,7 @@ else
 	if [ -n "$running" ]; then
 		pass "found hooksd for this base dir: pid $running"
 	else
-		warn "no hooksd running for $base/jobs.yaml (fine for --once/--check drives)"
+		warn "no hooksd running for $base/jobs.yaml (fine for --check drives)"
 	fi
 fi
 

@@ -4,13 +4,9 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
-    // Run poll-mode jobs forever.
-    Watch,
-    // Cycle poll-mode jobs once, run what is new, exit. For timers and cron.
-    Once,
     // Validate the config and exit without touching anything.
     Check,
-    // Run all jobs forever and accept webhooks for webhook-mode jobs here.
+    // Run all jobs forever and accept webhooks for them here.
     Serve(String),
 }
 
@@ -26,13 +22,11 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:8931";
 pub const USAGE: &str = "\
 hooksd watches remote git branches and runs commands when one moves.
 
-usage: hooksd --config <file> [--check | --once | watch | serve [addr]]
+usage: hooksd --config <file> [--check | serve [addr]]
 
   --config <file>   job definitions (required)
   --check           validate the config, then exit
-  --once            cycle poll-mode jobs once, run what changed, then exit
-  watch             poll poll-mode jobs forever (default)
-  serve [addr]      run all jobs and accept webhooks for webhook jobs, default 127.0.0.1:8931
+  serve [addr]      run all jobs and accept webhooks for them, default 127.0.0.1:8931
   --foreground      also echo events to stderr, one CSV line each
   -h, --help        show this text
   -V, --version     show the version
@@ -61,8 +55,6 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, Stri
                 config = Some(PathBuf::from(value));
             }
             "--check" => set_mode(&mut mode, Mode::Check)?,
-            "--once" => set_mode(&mut mode, Mode::Once)?,
-            "watch" => set_mode(&mut mode, Mode::Watch)?,
             "serve" => {
                 // A following argument that is not a flag is the address.
                 let addr = match it.peek() {
@@ -78,7 +70,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Invocation, Stri
     }
 
     let config = config.ok_or_else(|| "no --config given".to_string())?;
-    Ok(Invocation::Run(Cli { config, mode: mode.unwrap_or(Mode::Watch), foreground }))
+    Ok(Invocation::Run(Cli {
+        config,
+        mode: mode.unwrap_or(Mode::Serve(DEFAULT_ADDR.to_string())),
+        foreground,
+    }))
 }
 
 fn set_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), String> {
@@ -107,9 +103,9 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_watch() {
+    fn defaults_to_serve() {
         let c = cli(&["--config", "jobs.json"]);
-        assert_eq!(c.mode, Mode::Watch);
+        assert_eq!(c.mode, Mode::Serve(DEFAULT_ADDR.to_string()));
         assert_eq!(c.config, PathBuf::from("jobs.json"));
         assert!(!c.foreground);
     }
@@ -122,8 +118,6 @@ mod tests {
     #[test]
     fn parses_each_mode() {
         assert_eq!(cli(&["--config", "j", "--check"]).mode, Mode::Check);
-        assert_eq!(cli(&["--config", "j", "--once"]).mode, Mode::Once);
-        assert_eq!(cli(&["--config", "j", "watch"]).mode, Mode::Watch);
         assert_eq!(cli(&["--config", "j", "serve"]).mode, Mode::Serve(DEFAULT_ADDR.to_string()));
         assert_eq!(
             cli(&["--config", "j", "serve", "0.0.0.0:9000"]).mode,
@@ -133,7 +127,7 @@ mod tests {
 
     #[test]
     fn rejects_conflicting_modes() {
-        let err = run(&["--config", "j", "--once", "--check"]).unwrap_err();
+        let err = run(&["--config", "j", "serve", "--check"]).unwrap_err();
         assert!(err.contains("cannot be combined"), "{}", err);
     }
 
@@ -145,12 +139,20 @@ mod tests {
 
     #[test]
     fn requires_a_config() {
-        assert!(run(&["--once"]).unwrap_err().contains("no --config"));
+        assert!(run(&["serve"]).unwrap_err().contains("no --config"));
     }
 
     #[test]
     fn reports_unknown_arguments() {
         assert!(run(&["--config", "j", "--nope"]).unwrap_err().contains("unknown argument"));
+    }
+
+    #[test]
+    fn rejects_the_removed_poll_commands() {
+        for arg in ["--once", "watch"] {
+            let err = run(&["--config", "j", arg]).unwrap_err();
+            assert!(err.contains("unknown argument"), "{}: {}", arg, err);
+        }
     }
 
     #[test]

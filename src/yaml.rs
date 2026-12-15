@@ -455,10 +455,10 @@ mod tests {
 
     #[test]
     fn reads_a_flat_mapping() {
-        let v = parse_ok("id: site\nbranch: main\npoll: 30\n");
+        let v = parse_ok("id: site\nbranch: main\ntimeout: 30\n");
         assert_eq!(v.get("id").and_then(|x| x.as_str()), Some("site"));
         assert_eq!(v.get("branch").and_then(|x| x.as_str()), Some("main"));
-        assert_eq!(v.get("poll").and_then(|x| x.as_u64()), Some(30));
+        assert_eq!(v.get("timeout").and_then(|x| x.as_u64()), Some(30));
     }
 
     #[test]

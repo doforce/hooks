@@ -86,21 +86,24 @@ events=$(
 )
 [ -z "$events" ] && note "src/daemon.rs: cannot find the NAME_* constants; if they moved, update check/doc-drift.sh"
 
-listed=$(
-	sed -n '/^`event` is one of/p' README.md |
-		sed 's/.*is one of//' |
-		grep -oE '`[a-z_]+`' | tr -d '`' | sort -u
-)
-if [ -z "$listed" ]; then
-	note "README.md: cannot find the event list sentence; if it was reworded, update check/doc-drift.sh"
-fi
+# A tree without a manual has nothing to drift from; the manual is optional.
+if [ -f README.md ]; then
+	listed=$(
+		sed -n '/^`event` is one of/p' README.md |
+			sed 's/.*is one of//' |
+			grep -oE '`[a-z_]+`' | tr -d '`' | sort -u
+	)
+	if [ -z "$listed" ]; then
+		note "README.md: cannot find the event list sentence; if it was reworded, update check/doc-drift.sh"
+	fi
 
-for name in $listed; do
-	contains "$events" "$name" || note "README.md: event \"$name\" is listed but nothing emits it"
-done
-for name in $events; do
-	contains "$listed" "$name" || note "README.md: event \"$name\" exists but the list of events omits it"
-done
+	for name in $listed; do
+		contains "$events" "$name" || note "README.md: event \"$name\" is listed but nothing emits it"
+	done
+	for name in $events; do
+		contains "$listed" "$name" || note "README.md: event \"$name\" exists but the list of events omits it"
+	done
+fi
 
 # --- Config keys and defaults ---------------------------------------------
 top=$(sed -n '/^pub const TOP_KEYS/,/];/p' src/config.rs | grep -oE '"[a-z_]+"' | tr -d '"' | sort -u)
@@ -108,6 +111,7 @@ job=$(sed -n '/^pub const JOB_KEYS/,/];/p' src/config.rs | grep -oE '"[a-z_]+"' 
 [ -z "$top" ] && note "src/config.rs: cannot find TOP_KEYS; if it moved, update check/doc-drift.sh"
 [ -z "$job" ] && note "src/config.rs: cannot find JOB_KEYS; if it moved, update check/doc-drift.sh"
 
+if [ -f README.md ]; then
 readme_top=$(
 	awk '/^## Configure/,/^Per job:/' README.md |
 		grep -E '^\| `[a-z_]+`' | sed -n 's/^| `\([a-z_]*\)`.*/\1/p' | sort -u
@@ -136,11 +140,13 @@ else
 			note "README.md: job key \"$key\" is documented but not accepted"
 	done
 fi
+fi
 
 # The defaults the key tables print, read from the named constants next to the
 # parser. A default that moves in code and not in the table is a reader
 # following a number the program does not use.
 check_default() {
+	[ -f README.md ] || return 0
 	key=$1
 	want=$2
 	have=$(grep -E "^\\| \`$key\` \\| " README.md | head -n 1 | awk -F'|' '{print $3}' | tr -d ' `')

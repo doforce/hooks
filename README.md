@@ -21,9 +21,7 @@ webhook cannot cause a deploy on its own.
 
     git ls-remote --heads <url> refs/heads/<branch>
 
-Measured on this machine: 5 ms against a local bare repository and about 1.2 s
-against GitHub, where TLS dominates and the payload is irrelevant. Each webhook
-check costs one handshake; N jobs never share one.
+Each webhook check costs one handshake; N jobs never share one.
 
 git answers for a branch that is not there with exit code 0 and no output, so
 the program distinguishes three outcomes, not two: a sha, gone, or unreadable.
@@ -39,45 +37,14 @@ group, so a timeout or a shutdown takes background children with it.
 
 ## Install as a systemd service
 
-On a machine with systemd, `run.sh` does the whole thing: builds the release
-binary, installs it and a generated unit, enables it so it comes back after a
-reboot, and starts it.
+On a machine with systemd, `run.sh` builds the release binary, installs it and a
+generated unit, enables it and starts it. Its help text is the option list:
 
-    sudo ./run.sh                 # deploy or redeploy, then restart
-    sudo ./run.sh start           # start it
-    sudo ./run.sh stop            # stop it
-    sudo ./run.sh restart         # stop then start
-    sudo ./run.sh status          # whether it runs, plus the last journal lines
-    sudo ./run.sh logs            # follow journalctl
-    sudo ./run.sh -r              # uninstall: stop, disable, remove unit and binary
+    ./run.sh --help
 
-Re-running `run.sh` rebuilds from src/, so what the service runs is always
-the current source. Options:
-
-| flag | meaning |
-| --- | --- |
-| `-c, --config <path>` | install this config instead of keeping the current one |
-| `--addr <addr>` | webhook address, default `127.0.0.1:8931` |
-| `-n, --no-start` | deploy and enable without starting now |
-| `--user <name>` | run the service as this user instead of root |
-
-The order matters and is the point: the build runs first, then the config is
-checked with the binary that is about to run it, and only then is the service
-touched. A build failure or a config this build cannot parse leaves the running
-daemon exactly as it was, so a bad deploy cannot take the service down.
-
-A config passed with `--config` is checked before it is moved into place,
-for the same reason. An already installed `/etc/hooksd/jobs.yaml` is never
-overwritten without `-c`, so redeploying does not revert your edits.
-
-The first run, with no config installed, seeds `/etc/hooksd/jobs.yaml` from
-the example and stops there without starting, because the example points at
-paths that do not exist yet. Edit it and run `sudo ./run.sh start`. Give
-it an absolute `state_dir` if you are not sure: without one it lands under
-the config file's directory.
-
-Uninstalling keeps the config, the environment file, the state directory and the
-logs. Deleting a file you hand-edited is not a guess a script should make.
+`run.sh` owns the deploy order and the config checks it applies. The first run,
+with no config installed, seeds `/etc/hooksd/jobs.yaml` from the example and
+stops; edit it and run `sudo ./run.sh start`.
 
 Webhook jobs read their secret from `HOOKS_SECRET`. The generated unit and the
 unit in `examples/` read that value from `/etc/hooksd/hooksd.env` when the file
@@ -86,23 +53,6 @@ readable only by root:
 
     printf 'HOOKS_SECRET=%s\n' 'replace-with-a-long-random-secret' \
       | sudo install -m 0600 /dev/stdin /etc/hooksd/hooksd.env
-
-`run.sh` loads the same file before it runs `--check`, so the check sees the
-environment the service will see. For a manual run, export `HOOKS_SECRET` in
-the shell that starts `hooksd`.
-
-### By hand
-
-    cargo build --release
-    install -m 0755 target/release/hooksd /usr/local/bin/
-    cp examples/hooksd.service /etc/systemd/system/
-    systemctl enable --now hooksd
-
-The unit in `examples/` matches the one `run.sh` generates. It passes
-`--foreground`, which echoes one CSV line per event to stderr so events show
-up in `journalctl -u hooksd`. It also deliberately omits `ProtectSystem=strict`,
-because that would make everything outside a fixed list read-only and the unit
-cannot know which directories your config names.
 
 ## Watching the repository hooksd lives in
 
@@ -119,13 +69,9 @@ puts its script in `state_dir/running/` before executing it. The script is
 deleted, the run fails with ENOENT, the event log keeps writing to an unlinked
 file, and the next cycle tries the same thing again.
 
-That is now refused at startup rather than discovered later:
-
-    self: clean deletes every untracked file under /srv/site, and state_dir is
-    inside it; move state_dir outside that directory or drop clean
-
-Symlinks are resolved before comparing, so a link cannot hide the overlap.
-Placing `state_dir` as a sibling of the job directory is enough to avoid it.
+The overlap is refused at startup rather than discovered later, with symlinks
+resolved before comparing. Placing `state_dir` as a sibling of the job directory
+is enough to avoid it.
 
 ## Configure
 Config is YAML. Paths are relative to the config file, not to the daemon's
@@ -244,8 +190,8 @@ removed from older files, so one noisy job cannot force another's history out.
 An event record looks like this:
 
     {"ts":1797210307,"job":"site","event":"success","attempt":0,"max_attempts":3,
-     "dir":"/srv/site","sha":"5ef16654...","prev":"4c1a2b93...","head":"5ef16654...",
-     "log":"/srv/hooksd/logs/site/2023-11-14/221320-5ef16654.log","duration_s":7.09}
+     "dir":"/srv/site","sha":"<tip>","prev":"<previous>","head":"<tip>",
+     "log":"/srv/hooksd/logs/site/2023-11-14/221320-<short sha>.log","duration_s":7.09}
 
 `ts` is unix seconds and `duration_s` is seconds here, because this file is read
 by a program. The console line carries the same facts as a local timestamp and a
@@ -333,29 +279,14 @@ A webhook that arrives while the branch is still at the recorded commit logs
 
 ## Behaviour worth knowing
 
-- A branch that no longer exists is reported as `branch_gone`, not as an error,
-  and the last processed commit is kept, so a delete and re-create shows up as a
-  normal change.
-- Network and auth failures never count against `max_attempts`. Only the job's
-  own commands do.
-- Every run gets its own process group, so a timeout, a shutdown, or a plain
-  successful exit takes background children down with it. A daemon killed with
-  -9 leaves a `running/` record behind, and the next start kills that group
-  before doing anything else.
-- A job that has given up runs again when the next webhook names a new tip.
+- A daemon killed with -9 leaves a `running/` record behind, and the next start
+  kills that group before doing anything else.
 - An idle daemon sleeps on its sockets and condition variables rather than on a
   timer, so it costs no measurable CPU and `SIGTERM` lands in milliseconds.
 - With `sync: "checkout"`, a directory already at the remote tip with no failed
   attempts behind it logs `unchanged` and skips the commands. This keeps a
   self-restarting deploy from running again after it stopped the daemon before
   the success could be recorded.
-- Two jobs may not share a directory.
-- With `sync: "checkout"`, the directory ends up on the configured `branch` at
-  the remote tip, not on a detached commit, so a commit made there belongs to a
-  branch. A local branch holding commits the remote lacks stops the update
-  instead of being reset, because resetting is how such a commit gets lost.
-- With `sync: "checkout"`, a non-empty directory that is not a git repository
-  is refused rather than overwritten.
 
 ## Formatting and pre-commit
 

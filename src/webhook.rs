@@ -157,7 +157,8 @@ fn serve_listener(
                     // A descriptor problem repeats forever, so give it a pause
                     // rather than a spin. One connection failing is not one.
                     eprintln!("hooksd: webhook accept failed: {}", e);
-                    std::thread::sleep(Duration::from_millis(200));
+                    // Back off after an accept error; not an idle wait.
+                    std::thread::sleep(Duration::from_millis(200)); // allow-sleep-waits: backoff after accept error
                 }
             },
             // The stop pipe: either a signal wrote a byte or stop() did.
@@ -546,28 +547,46 @@ pub enum Status {
     HeadersTooLarge,
 }
 
+// The numbers and reason phrases this endpoint can answer, one constant per
+// status so check/doc-drift.sh compares the manual against the same values the
+// wire response is built from.
+pub const CODE_ACCEPTED: u16 = 202;
+pub const CODE_BAD_REQUEST: u16 = 400;
+pub const CODE_UNAUTHORIZED: u16 = 401;
+pub const CODE_NOT_FOUND: u16 = 404;
+pub const CODE_METHOD_NOT_ALLOWED: u16 = 405;
+pub const CODE_PAYLOAD_TOO_LARGE: u16 = 413;
+pub const CODE_HEADERS_TOO_LARGE: u16 = 431;
+pub const REASON_ACCEPTED: &str = "Accepted";
+pub const REASON_BAD_REQUEST: &str = "Bad Request";
+pub const REASON_UNAUTHORIZED: &str = "Unauthorized";
+pub const REASON_NOT_FOUND: &str = "Not Found";
+pub const REASON_METHOD_NOT_ALLOWED: &str = "Method Not Allowed";
+pub const REASON_PAYLOAD_TOO_LARGE: &str = "Payload Too Large";
+pub const REASON_HEADERS_TOO_LARGE: &str = "Request Header Fields Too Large";
+
 impl Status {
     pub fn code(self) -> u16 {
         match self {
-            Status::Accepted => 202,
-            Status::BadRequest => 400,
-            Status::Unauthorized => 401,
-            Status::NotFound => 404,
-            Status::MethodNotAllowed => 405,
-            Status::PayloadTooLarge => 413,
-            Status::HeadersTooLarge => 431,
+            Status::Accepted => CODE_ACCEPTED,
+            Status::BadRequest => CODE_BAD_REQUEST,
+            Status::Unauthorized => CODE_UNAUTHORIZED,
+            Status::NotFound => CODE_NOT_FOUND,
+            Status::MethodNotAllowed => CODE_METHOD_NOT_ALLOWED,
+            Status::PayloadTooLarge => CODE_PAYLOAD_TOO_LARGE,
+            Status::HeadersTooLarge => CODE_HEADERS_TOO_LARGE,
         }
     }
 
     pub fn reason(self) -> &'static str {
         match self {
-            Status::Accepted => "Accepted",
-            Status::BadRequest => "Bad Request",
-            Status::Unauthorized => "Unauthorized",
-            Status::NotFound => "Not Found",
-            Status::MethodNotAllowed => "Method Not Allowed",
-            Status::PayloadTooLarge => "Payload Too Large",
-            Status::HeadersTooLarge => "Request Header Fields Too Large",
+            Status::Accepted => REASON_ACCEPTED,
+            Status::BadRequest => REASON_BAD_REQUEST,
+            Status::Unauthorized => REASON_UNAUTHORIZED,
+            Status::NotFound => REASON_NOT_FOUND,
+            Status::MethodNotAllowed => REASON_METHOD_NOT_ALLOWED,
+            Status::PayloadTooLarge => REASON_PAYLOAD_TOO_LARGE,
+            Status::HeadersTooLarge => REASON_HEADERS_TOO_LARGE,
         }
     }
 

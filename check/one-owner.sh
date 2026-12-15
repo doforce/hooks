@@ -100,6 +100,22 @@ rule day-stamp-shape src/events.rs 'len\(\) == 10' \
 	'Retention deletes by name, so the check that stops it deleting something it' \
 	'did not create has to be the same check everywhere.'
 
+# Idle waits block on an event, not on a timer that re-checks a flag. The three
+# remaining sleeps are each a bounded wait for a child or a backoff, marked on
+# the line with allow-sleep-waits so a new timer loop has to say why.
+rule sleep-waits src/wake.rs 'thread::sleep' \
+	'Use an event wait instead:' \
+	'' \
+	'  wake::Stop::wait / wait_change, or poll() on the stop pipe.' \
+	'' \
+	'An idle thread that wakes on a timer costs a fixed share of a core forever.'
+
+# Tests write into scratch space they own and remove, never a fixed path.
+rule scratch-root src/testutil.rs 'std::env::temp_dir' \
+	'Use testutil::scratch(name), which owns and removes the directory:' \
+	'' \
+	'  let base = crate::testutil::scratch("name");'
+
 if [ "$fail" -gt 0 ]; then
 	printf '\n%s concept(s) written down more than once.\n' "$fail" >&2
 	exit 1

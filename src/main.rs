@@ -499,6 +499,26 @@ mod tests {
     }
 
     #[test]
+    fn checkout_refuses_a_non_empty_directory_that_is_not_a_repository() {
+        let base = crate::testutil::scratch("layout-nonrepo");
+        let dir = base.join("site");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("notes.txt"), "someone's files").expect("write");
+        let config = config_with(base.join("state"), dir, false);
+        let message = check_layout(&config).expect_err("must refuse");
+        assert!(message.contains("not a git repository"), "{}", message);
+    }
+
+    #[test]
+    fn checkout_accepts_an_empty_directory_and_initialises_it() {
+        let base = crate::testutil::scratch("layout-empty");
+        let dir = base.join("site");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config = config_with(base.join("state"), dir, false);
+        check_layout(&config).expect("an empty directory is fine");
+    }
+
+    #[test]
     fn a_relative_directory_is_refused() {
         let base = crate::testutil::scratch("layout-relative");
         std::fs::create_dir_all(base.join("rel")).expect("dir");

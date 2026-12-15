@@ -58,7 +58,8 @@ fn branch_within(url: &str, refname: &str, timeout: Duration) -> Probe {
                 let _ = child.wait();
                 break None;
             }
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            // Waiting for a child git that a webhook just asked for; not idle.
+            Ok(None) => thread::sleep(Duration::from_millis(20)), // allow-sleep-waits: waiting for the git child
             Err(e) => return Probe::Err(format!("cannot wait for git: {}", e)),
         }
     };

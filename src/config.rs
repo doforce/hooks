@@ -49,11 +49,14 @@ pub struct Config {
     pub jobs: Vec<Job>,
 }
 
-const TOP_KEYS: [&str; 6] =
+// The keys the parser accepts, in the order the manual lists them. One list,
+// because a key that exists in the parser and not in the table is a key nobody
+// can discover, and check/doc-drift.sh compares the manual against this list.
+pub const TOP_KEYS: [&str; 6] =
     ["state_dir", "log_dir", "keep_run_logs", "keep_event_logs", "webhook_trusted_proxies", "jobs"];
 
 pub const SECRET_ENV: &str = "HOOKS_SECRET";
-const JOB_KEYS: [&str; 11] = [
+pub const JOB_KEYS: [&str; 11] = [
     "id",
     "url",
     "branch",
@@ -67,11 +70,13 @@ const JOB_KEYS: [&str; 11] = [
     "keep_event_logs",
 ];
 
-const DEFAULT_TIMEOUT: u64 = 1800;
-const DEFAULT_MAX_ATTEMPTS: u64 = 5;
-const DEFAULT_STATE_DIR: &str = ".hooksd";
-const DEFAULT_KEEP_RUN_LOGS: u64 = 30;
-const DEFAULT_KEEP_EVENT_LOGS: u64 = 90;
+// The defaults the manual's tables print. Named constants rather than literals
+// in the prose, so check/doc-drift.sh can compare the two.
+pub const DEFAULT_TIMEOUT: u64 = 1800;
+pub const DEFAULT_MAX_ATTEMPTS: u64 = 5;
+pub const DEFAULT_STATE_DIR: &str = ".hooksd";
+pub const DEFAULT_KEEP_RUN_LOGS: u64 = 30;
+pub const DEFAULT_KEEP_EVENT_LOGS: u64 = 90;
 
 pub fn load(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path)
@@ -274,14 +279,8 @@ fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
         Some(v) => v.as_bool().ok_or_else(|| format!("{}: clean must be true or false", where_))?,
         None => false,
     };
-    let sync = match raw.get("sync") {
-        Some(Value::Str(s)) if s == "run" => {
-            if clean {
-                return Err(format!("{}: clean requires \"sync\": \"checkout\"", where_));
-            }
-            Sync::Run
-        }
-        Some(Value::Str(s)) if s == "checkout" => Sync::Checkout { clean },
+    let sync_text = match raw.get("sync") {
+        Some(Value::Str(s)) => s.as_str(),
         Some(other) => {
             return Err(format!(
                 "{}: sync must be \"run\" or \"checkout\", got {}",
@@ -289,11 +288,21 @@ fn parse_job(index: usize, raw: &Value, base: &Path) -> Result<Job, String> {
                 other.kind()
             ))
         }
-        None => {
+        None => "run",
+    };
+    let sync = match sync_text {
+        "run" => {
             if clean {
                 return Err(format!("{}: clean requires \"sync\": \"checkout\"", where_));
             }
             Sync::Run
+        }
+        "checkout" => Sync::Checkout { clean },
+        other => {
+            return Err(format!(
+                "{}: sync must be \"run\" or \"checkout\", got {:?}",
+                where_, other
+            ))
         }
     };
 
@@ -449,6 +458,19 @@ jobs:
             );
         }
         assert_eq!(cfg.jobs[0].dir, PathBuf::from("/srv/site"));
+
+        // The example is also documentation: the keys it spells out have to be
+        // keys the parser accepts, and the values it shows have to be the
+        // defaults a reader will get when they delete the line.
+        let text = std::fs::read_to_string("examples/jobs.yaml").expect("read the example");
+        assert!(text.contains(&format!(
+            "state_dir: {}",
+            cfg.state_dir.file_name().unwrap().to_str().unwrap()
+        )));
+        assert_eq!(cfg.keep_run_logs, DEFAULT_KEEP_RUN_LOGS as u32);
+        assert_eq!(cfg.keep_event_logs, DEFAULT_KEEP_EVENT_LOGS as u32);
+        assert!(text.contains(&format!("keep_run_logs: {}", DEFAULT_KEEP_RUN_LOGS)));
+        assert!(text.contains(&format!("keep_event_logs: {}", DEFAULT_KEEP_EVENT_LOGS)));
     }
 
     #[test]
@@ -666,6 +688,14 @@ jobs:
     fn reports_the_line_of_a_yaml_mistake() {
         let err = parse_in("jobs:\n  - id: a\n   run: broken\n").unwrap_err();
         assert!(err.contains("line"), "{}", err);
+    }
+
+    #[test]
+    fn a_secret_that_is_only_whitespace_is_rejected() {
+        // The secret is validated untrimmed by config::webhook_secret, so a
+        // value of spaces is refused instead of becoming an empty credential.
+        let err = webhook_secret(Some(" \t ".to_string())).unwrap_err();
+        assert!(err.contains("must not be empty"), "{}", err);
     }
 
     #[test]

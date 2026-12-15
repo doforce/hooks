@@ -225,7 +225,8 @@ pub fn terminate_group(pgid: i32) {
         if !group_alive(pgid) {
             return;
         }
-        thread::sleep(POLL);
+        // Only reached while a terminated group is being waited out; not an idle loop.
+        thread::sleep(POLL); // allow-sleep-waits: grace period while terminating a process group
     }
     send(pgid, SIGKILL);
 }

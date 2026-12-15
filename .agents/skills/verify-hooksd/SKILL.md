@@ -5,64 +5,33 @@ description: Drive the hooksd binary end to end and capture proof. Use when veri
 
 # Verify hooksd
 
-hooksd is one binary with no UI: driving it means running it against a config
-file and reading what it prints and writes. Prove behaviour by changing a real
-branch, running the real binary, and asserting on the side effect, not by
-running the test suite.
+hooksd has no UI: prove behaviour by changing a real branch, running the real
+binary, and asserting on the side effect, not by running the test suite. Every
+proof drives `serve`; a job does nothing until an authenticated webhook names it.
 
 ## Scripts
 
-Scripts in `scripts/` take explicit arguments and can be run directly:
+Scripts in `scripts/` take explicit arguments. Run `scripts/<name>.sh` with no
+arguments for its usage line; each one refuses a base dir whose path does not
+contain `hooksd-verify`.
 
 | script | use |
 | --- | --- |
-| `scaffold-remote.sh <base-dir> [branch...]` | throwaway bare remote, a clone, and an empty job dir |
-| `push-change.sh <base-dir> [content]` | commit and push a change, print the new sha |
-| `start-daemon.sh <base-dir> [addr]` | start `serve --foreground` in the background, wait until watching, print pid |
-| `hook.sh <base-dir> [job-id]` | send an authenticated webhook and print the status line |
-| `doctor.sh <base-dir> [pid]` | read-only "is this instance worth driving" check |
-| `stop-daemon.sh <pid>` | TERM, wait, report |
-| `idle-cost.sh <pid> [seconds]` | CPU and wakeups of a running daemon |
-| `cleanup.sh <base-dir> [--keep-logs]` | stop what we started, delete scratch, keep evidence |
-
-Base dirs must contain `hooksd-verify` in their path; scaffold and cleanup
-refuse anything else.
-
-## Launch
-
-Build once and check the version:
-
-    cd <repo root>
-    cargo build --release
-    ./target/release/hooksd --version
-
-Modes:
-
-| mode | behaviour |
-| --- | --- |
-| `--config F --check` | validate and print the plan, change nothing |
-| `--config F serve [addr]` | run jobs and serve webhooks (the default) |
-
-Every proof drives `serve`: a job does nothing until a webhook names it. Use
-`pid=$(scripts/start-daemon.sh "$base" 127.0.0.1:8931)`. It waits for the
-`watching` log line rather than a pid, and `--foreground` puts events on
-stderr. A `--check` run proves the plan and nothing else.
-
-## Doctor
-
-Run before driving and after anything looks wrong:
-
-    scripts/doctor.sh "$base" "$pid"
-
-Exit 1 means do not drive it. It is read-only: checks the binary version, that
-the pid is hooksd, and that state/log paths belong to this base dir.
+| `scaffold-remote.sh` | bare remote, a clone, an empty job dir |
+| `push-change.sh` | commit and push a change, print the new sha |
+| `start-daemon.sh` | start `serve --foreground`, wait for `watching`, print pid |
+| `hook.sh` | send an authenticated webhook, print the status line |
+| `doctor.sh` | read-only "is this instance worth driving" check; exit 1 means do not drive |
+| `stop-daemon.sh` | TERM, wait, report |
+| `idle-cost.sh` | CPU share and wakeups of a running daemon |
+| `cleanup.sh` | stop what we started, keep `evidence/` |
 
 ## Drive
 
-Shape of one drive (see `examples/jobs.yaml` for every config key):
+Build once (`cargo build --release`), then:
 
     base=/root/build/hooksd-verify/<name>
-    .agents/skills/verify-hooksd/scripts/scaffold-remote.sh "$base" main
+    scripts/scaffold-remote.sh "$base" main
     cat >"$base/jobs.yaml" <<YAML
     state_dir: $base/state
     log_dir: $base/logs
@@ -80,23 +49,18 @@ Shape of one drive (see `examples/jobs.yaml` for every config key):
     scripts/hook.sh "$base" site
     scripts/hook.sh "$base" site
 
-The second hook proves the recorded commit is honoured: it answers `202`
-either way, the event log carries one `success` and then one `unchanged`, and
-`deployed.txt` is written once. A `push-change.sh` call between the two makes
-the second hook run the commands again.
-
-Assert on user-visible output: the config plan, the HTTP status for a webhook,
-the side effect (files written, commit checked out), and the matching event log
-line.
+The second hook answers `202` either way; the event log carries one `success`
+then one `unchanged`, and `deployed.txt` is written once. `push-change.sh`
+between the two makes the second hook run the commands again.
 
 ## Evidence
 
 Keep proofs under `$base/evidence/`; `cleanup.sh` preserves that dir and
-nothing else. Capture the exact command, the cycle or daemon output, the side
-effect, and the matching event line. Prove a skipped run by absence (no second
-line, counter unchanged). After a timeout or shutdown, look for stray children
-with `ps -eo pid,pgid,args`. For idle cost, run `scripts/idle-cost.sh <pid> 20`
-and assert `cpu_share_of_one_core` and `wakes_per_s`.
+nothing else. Capture the exact command, the daemon output, the side effect, and
+the matching event line. Prove a skipped run by absence. After a timeout or
+shutdown, look for stray children with `ps -eo pid,pgid,args`; for idle cost run
+`scripts/idle-cost.sh <pid> 20` and assert `cpu_share_of_one_core` and
+`wakes_per_s`.
 
 ## Cleanup
 
@@ -104,5 +68,4 @@ and assert `cpu_share_of_one_core` and `wakes_per_s`.
     scripts/cleanup.sh "$base" --keep-logs
     find "$base/evidence" -type f
 
-An empty `find` means cleanup ate the proof. `cleanup.sh` stops only hooksd
-whose `--config` names this base dir, never by process name.
+An empty `find` means cleanup ate the proof.

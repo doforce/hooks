@@ -365,6 +365,20 @@ pub enum Kind {
     RunFailed,
 }
 
+// The words the event file and the console line carry. One constant per kind,
+// so check/doc-drift.sh compares the manual's list against the same values the
+// match returns instead of against a second copy.
+pub const NAME_SUCCESS: &str = "success";
+pub const NAME_FAILURE: &str = "failure";
+pub const NAME_TIMEOUT: &str = "timeout";
+pub const NAME_GAVE_UP: &str = "gave_up";
+pub const NAME_UNCHANGED: &str = "unchanged";
+pub const NAME_CHECKOUT: &str = "checkout";
+pub const NAME_CHECKOUT_FAILED: &str = "checkout_failed";
+pub const NAME_PROBE_ERROR: &str = "probe_error";
+pub const NAME_BRANCH_GONE: &str = "branch_gone";
+pub const NAME_RUN_FAILED: &str = "run_failed";
+
 impl Kind {
     // The word that appears in the event file and on the console line. Changing
     // one of these breaks a reader's grep, so it is a deliberate edit here.
@@ -373,16 +387,16 @@ impl Kind {
     // compile error, so the set of names cannot fall behind the set of kinds.
     pub fn as_str(self) -> &'static str {
         match self {
-            Kind::Success => "success",
-            Kind::Failure => "failure",
-            Kind::Timeout => "timeout",
-            Kind::GaveUp => "gave_up",
-            Kind::Unchanged => "unchanged",
-            Kind::Checkout => "checkout",
-            Kind::CheckoutFailed => "checkout_failed",
-            Kind::ProbeError => "probe_error",
-            Kind::BranchGone => "branch_gone",
-            Kind::RunFailed => "run_failed",
+            Kind::Success => NAME_SUCCESS,
+            Kind::Failure => NAME_FAILURE,
+            Kind::Timeout => NAME_TIMEOUT,
+            Kind::GaveUp => NAME_GAVE_UP,
+            Kind::Unchanged => NAME_UNCHANGED,
+            Kind::Checkout => NAME_CHECKOUT,
+            Kind::CheckoutFailed => NAME_CHECKOUT_FAILED,
+            Kind::ProbeError => NAME_PROBE_ERROR,
+            Kind::BranchGone => NAME_BRANCH_GONE,
+            Kind::RunFailed => NAME_RUN_FAILED,
         }
     }
 }
@@ -1051,6 +1065,20 @@ mod tests {
     // A name shared by two kinds makes one of them impossible to grep for, and
     // a name that is not lower snake case breaks every reader that parses it.
     // check/doc-drift.sh asserts the same list against the manual.
+    // A run that cannot start is not a probe error: the remote was readable and
+    // the tip moved, so the name has to say where the failure actually was.
+    #[test]
+    fn a_run_that_cannot_start_has_its_own_event_name() {
+        let fixture = Fixture::new("runfailed-name");
+        let engine = fixture.engine();
+        let job = fixture.job(&["true"], 3);
+        std::fs::remove_dir_all(fixture.base.join("state")).expect("state dir");
+        std::fs::write(fixture.base.join("state"), "not a directory").expect("plant a file");
+        engine.cycle(&job);
+        assert!(fixture.event_names().contains(&NAME_RUN_FAILED.to_string()));
+        assert!(!fixture.event_names().contains(&NAME_PROBE_ERROR.to_string()));
+    }
+
     #[test]
     fn every_event_kind_has_its_own_name() {
         let mut names: Vec<&str> = Kind::ALL.iter().map(|kind| kind.as_str()).collect();
@@ -1169,6 +1197,85 @@ mod tests {
             stopped_at.elapsed()
         );
         assert_eq!(fixture.run_count(), 0, "no cycle from the shutdown wake");
+    }
+
+    // A job never runs beside itself: two triggers while a run is in flight
+    // queue one cycle each, and the second finds the tip unchanged. A second
+    // copy of the same deploy would see the marker file the first one wrote.
+    #[test]
+    fn a_job_never_runs_beside_itself() {
+        let fixture = Fixture::new("serial");
+        let engine = Arc::new(fixture.engine());
+        let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        table.lock().expect("lock").push(("t".to_string(), tx.clone()));
+        let stop = engine.stop_flag();
+        let guard = fixture.base.join("running");
+        let command = format!(
+            "if [ -f {g} ]; then echo overlap >> {m}; exit 99; fi; touch {g}; sleep 0.4; rm -f {g}; echo run >> {m}",
+            g = path(&guard),
+            m = path(&fixture.marker)
+        );
+        let job = fixture.job(&[&command], 3);
+        let handle = thread::spawn(move || job_loop(job, engine, rx));
+        tx.send(()).expect("first trigger");
+        tx.send(()).expect("second trigger");
+        for _ in 0..200 {
+            if fixture.run_count() >= 1 && !guard.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let text = fs::read_to_string(&fixture.marker).expect("marker");
+        assert_eq!(text.lines().count(), 1, "one run, no overlap: {:?}", text);
+        assert!(!text.contains("overlap"), "the two cycles overlapped: {:?}", text);
+        stop.stop();
+        wake_all(&table);
+        drop(tx);
+        handle.join().expect("join");
+    }
+
+    // Different jobs never wait on each other: a slow job on one channel must
+    // not delay a run on another job's channel.
+    #[test]
+    fn different_jobs_do_not_wait_on_each_other() {
+        let fixture = Fixture::new("independent");
+        let engine = Arc::new(fixture.engine());
+        let slow_marker = fixture.base.join("slow.txt");
+        let fast_marker = fixture.base.join("fast.txt");
+        let (tx_slow, rx_slow) = mpsc::channel();
+        let (tx_fast, rx_fast) = mpsc::channel();
+        let slow_job = fixture.job(&[&format!("sleep 1; echo slow >> {}", path(&slow_marker))], 3);
+        let fast_job = fixture.job(&[&format!("echo fast >> {}", path(&fast_marker))], 3);
+        let slow = {
+            let engine = engine.clone();
+            thread::spawn(move || job_loop(slow_job, engine, rx_slow))
+        };
+        let fast = {
+            let engine = engine.clone();
+            thread::spawn(move || job_loop(fast_job, engine, rx_fast))
+        };
+        tx_slow.send(()).expect("slow trigger");
+        thread::sleep(Duration::from_millis(100));
+        let at = Instant::now();
+        tx_fast.send(()).expect("fast trigger");
+        for _ in 0..100 {
+            if fast_marker.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fast_marker.exists(), "the fast job ran while the slow one was busy");
+        assert!(
+            at.elapsed() < Duration::from_millis(800),
+            "the fast job waited: {:?}",
+            at.elapsed()
+        );
+        engine.stop_flag().stop();
+        drop(tx_slow);
+        drop(tx_fast);
+        slow.join().expect("join slow");
+        fast.join().expect("join fast");
     }
 
     // A job whose listener is gone must not spin on the closed channel:

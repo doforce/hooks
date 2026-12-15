@@ -1,6 +1,6 @@
 [package]
 name = "hooksd"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Zero-dependency remote git branch watcher that runs commands when a branch moves"
 license = "MIT"

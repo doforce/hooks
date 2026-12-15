@@ -24,7 +24,7 @@
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct Inner {
     stopped: bool,
@@ -192,6 +192,13 @@ pub fn install_signal_handlers(stop: &Stop) {
 // interrupts the call is retried, because the handler also writes to the pipe,
 // which makes the very next poll return.
 pub fn wait_any(fds: &[i32]) -> io::Result<usize> {
+    wait_any_timeout(fds, None).map(|found| found.expect("an unbounded wait always finds one"))
+}
+
+// Same as wait_any, but stops after the timeout and returns None instead of an
+// index. A child watch uses it with the child's exit descriptor and the stop
+// pipe, so a run is woken by whichever happens first rather than by a timer.
+pub fn wait_any_timeout(fds: &[i32], timeout: Option<Duration>) -> io::Result<Option<usize>> {
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -203,10 +210,23 @@ pub fn wait_any(fds: &[i32]) -> io::Result<usize> {
     }
     const POLLIN: i16 = 1;
 
+    // Round up so a sub-millisecond remainder is not turned into a zero
+    // timeout, which would make the caller spin until the deadline.
+    let millis = match timeout {
+        Some(duration) => {
+            let millis = duration.as_micros().div_ceil(1000);
+            if millis > i32::MAX as u128 {
+                i32::MAX
+            } else {
+                millis as i32
+            }
+        }
+        None => -1,
+    };
     let mut watched: Vec<PollFd> =
         fds.iter().map(|fd| PollFd { fd: *fd, events: POLLIN, revents: 0 }).collect();
     loop {
-        let ready = unsafe { poll(watched.as_mut_ptr(), watched.len() as u64, -1) };
+        let ready = unsafe { poll(watched.as_mut_ptr(), watched.len() as u64, millis) };
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -214,8 +234,44 @@ pub fn wait_any(fds: &[i32]) -> io::Result<usize> {
             }
             return Err(error);
         }
+        if ready == 0 {
+            return Ok(None);
+        }
         if let Some(index) = watched.iter().position(|fd| fd.revents != 0) {
-            return Ok(index);
+            return Ok(Some(index));
+        }
+    }
+}
+
+// A child process's exit notification as an fd poll() can wait on. The kernel
+// makes it readable when the child exits, so a watch costs no timer and no
+// polling loop. pidfd_open is Linux 5.3+; older kernels return None and the
+// caller falls back to its polling loop.
+pub fn child_exit_fd(pid: u32) -> Option<i32> {
+    extern "C" {
+        fn syscall(number: i64, ...) -> i64;
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        const SYS_PIDFD_OPEN: i64 = 434;
+        // pidfd_open sets CLOEXEC itself; its flags argument accepts only
+        // PIDFD_NONBLOCK, so 0 is the one valid choice here.
+        let fd = unsafe { syscall(SYS_PIDFD_OPEN, pid as i64, 0i64) };
+        if fd >= 0 {
+            return Some(fd as i32);
+        }
+    }
+    let _ = pid;
+    None
+}
+
+pub fn close_fd(fd: i32) {
+    if fd >= 0 {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        unsafe {
+            close(fd);
         }
     }
 }

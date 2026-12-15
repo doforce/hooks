@@ -12,26 +12,25 @@
 use crate::config::Job;
 use std::process::{Command, Stdio};
 
-// Returns whether HEAD moved. A directory already at the target has nothing
-// new to deploy, which lets the caller skip a run that would repeat work after
-// an interrupted self-restart.
-pub fn update(job: &Job, sha: &str, clean: bool) -> Result<bool, String> {
+// Returns whether HEAD moved and what commit it now names. A directory already
+// at the target has nothing new to deploy, which lets the caller skip a run that
+// would repeat work after an interrupted self-restart.
+pub fn update(job: &Job, sha: &str, clean: bool) -> Result<Update, String> {
     if !job.dir.exists() {
         return Err(format!("directory {} does not exist", job.dir.display()));
     }
 
-    // Is this a git repository already?
-    match git(job, &["rev-parse", "--git-dir"]) {
-        Ok(_) => {}
-        Err(_) => {
-            git(job, &["init", "-q"])?;
-        }
+    // Is this a git repository already? A .git directory or a .git file
+    // (worktree, submodule) answers that without spawning git.
+    if !job.dir.join(".git").exists() {
+        git(job, &["init", "-q"])?;
     }
 
-    let has_origin = git(job, &["remote"])?.lines().any(|l| l.trim() == "origin");
-    if has_origin {
-        git(job, &["remote", "set-url", "origin", &job.url])?;
-    } else {
+    // Try to update origin first, and add it only when there is none. That is
+    // one git process in the common case, versus listing remotes and then
+    // setting. add also writes the fetch refspec that lets checkout guess a
+    // new branch, which a bare url key would not.
+    if git(job, &["remote", "set-url", "origin", &job.url]).is_err() {
         git(job, &["remote", "add", "origin", &job.url])?;
     }
 
@@ -59,7 +58,12 @@ pub fn update(job: &Job, sha: &str, clean: bool) -> Result<bool, String> {
     // the state this function exists to avoid, so refuse instead. Merging them
     // would be a different program: it has to decide what a conflicted deploy
     // means, and it would leave a merge commit the next update cannot reproduce.
+    let named = format!("refs/heads/{}", job.branch);
     let local = read_branch(job, &job.branch);
+    // symbolic-ref failing means detached HEAD or an unborn branch; both are
+    // ordinary states here, not errors to report.
+    let current = git(job, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default().trim().to_string();
+
     if let Some(local) = local.as_deref() {
         if local != target && !is_ancestor(job, local, &target)? {
             return Err(format!(
@@ -72,15 +76,16 @@ move it into the remote or delete it, then this job can follow it again",
         }
     }
 
-    let before = head(job);
+    // A branch that already carries HEAD points at the same commit as the
+    // branch tip, so the extra rev-parse is only needed for a detached or
+    // other-branch checkout.
+    let before = if current == named { local } else { head(job) };
 
     // Check out the branch before moving it. On a branch that is already checked
     // out, "git branch -f" refuses to move it, so the fast-forward has to go
     // through the work tree itself. That also keeps the checked-out files exactly
     // the commit they claim to be.
-    let named = format!("refs/heads/{}", job.branch);
-    let current = git(job, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
-    if current.trim() != named {
+    if current != named {
         git(job, &["checkout", "-q", &job.branch])?;
     }
 
@@ -104,7 +109,16 @@ move it into the remote or delete it, then this job can follow it again",
         // This deletes data, which is why it is off unless the config asks.
         git(job, &["clean", "-qxdf"])?;
     }
-    Ok(before.as_deref() != Some(target.as_str()))
+    Ok(Update { moved: before.as_deref() != Some(target.as_str()), head: target })
+}
+
+// What the checkout left HEAD at, so the caller does not have to ask git again
+// for a directory it just moved. target can differ from the probed sha when the
+// remote moved between probe and fetch, and this is the commit on disk.
+#[derive(Debug)]
+pub struct Update {
+    pub moved: bool,
+    pub head: String,
 }
 
 // The commit checked out in the job's directory, or None when the directory is
@@ -287,7 +301,9 @@ mod tests {
         let fixture = Fixture::new("create");
         let job = fixture.job(false);
         let sha = remote_head(&fixture.remote);
-        update(&job, &sha, false).expect("update");
+        let updated = update(&job, &sha, false).expect("update");
+        assert_eq!(updated.head, sha);
+        assert!(updated.moved, "a fresh checkout moves HEAD");
         assert_eq!(fixture.head(), sha);
         assert_eq!(
             fixture.current_branch().as_deref(),

@@ -50,6 +50,7 @@ fn branch_within(url: &str, refname: &str, timeout: Duration) -> Probe {
     let read_err = thread::spawn(move || read_all(stderr));
 
     let deadline = Instant::now() + timeout;
+    let exit_fd = crate::wake::child_exit_fd(child.id());
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -58,11 +59,18 @@ fn branch_within(url: &str, refname: &str, timeout: Duration) -> Probe {
                 let _ = child.wait();
                 break None;
             }
-            // Waiting for a child git that a webhook just asked for; not idle.
-            Ok(None) => thread::sleep(Duration::from_millis(20)), // allow-sleep-waits: waiting for the git child
+            Ok(None) => match exit_fd {
+                Some(fd) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let _ = crate::wake::wait_any_timeout(&[fd], Some(remaining));
+                }
+                // Older kernel without pidfd_open: fall back to a short poll.
+                None => thread::sleep(Duration::from_millis(20)), // allow-sleep-waits: waiting for the git child
+            },
             Err(e) => return Probe::Err(format!("cannot wait for git: {}", e)),
         }
     };
+    crate::wake::close_fd(exit_fd.unwrap_or(-1));
 
     let out = read_out.join().unwrap_or_default();
     let err = read_err.join().unwrap_or_default();

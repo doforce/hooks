@@ -154,6 +154,8 @@ impl Runner {
         )?;
 
         let deadline = started + job.timeout;
+        let exit_fd = crate::wake::child_exit_fd(child.id());
+        let wake_fd = self.stop.wake_fd();
         let outcome = loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -176,15 +178,22 @@ impl Runner {
                         let _ = child.wait();
                         break Outcome::TimedOut { duration: started.elapsed() };
                     }
-                    // Sleep until the next look, but let a shutdown cut the sleep
-                    // short: a stop must not wait out the remaining interval.
-                    let seen = self.stop.epoch();
-                    let wake_at = (Instant::now() + RUN_POLL).min(deadline);
-                    self.stop.wait_change(seen, wake_at);
+                    // Wait for either the child to exit or a shutdown, rather
+                    // than re-checking both on a timer. The fallback covers
+                    // kernels without pidfd_open and a Stop without a pipe.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if let (Some(exit_fd), Some(wake_fd)) = (exit_fd, wake_fd) {
+                        let _ = crate::wake::wait_any_timeout(&[exit_fd, wake_fd], Some(remaining));
+                    } else {
+                        let seen = self.stop.epoch();
+                        let wake_at = (Instant::now() + RUN_POLL).min(deadline);
+                        self.stop.wait_change(seen, wake_at);
+                    }
                 }
                 Err(e) => break Outcome::SpawnError(format!("cannot wait for the child: {}", e)),
             }
         };
+        crate::wake::close_fd(exit_fd.unwrap_or(-1));
 
         let _ = fs::remove_file(self.record_path(&job.id));
         let _ = fs::remove_file(&script);

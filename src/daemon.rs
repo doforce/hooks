@@ -146,9 +146,10 @@ impl Engine {
         }
 
         // Fast-forward the working directory before running, when asked to.
+        let mut checked_out_head = None;
         if let Sync::Checkout { clean } = job.sync {
             match crate::checkout::update(job, &sha, clean) {
-                Ok(moved) => {
+                Ok(updated) => {
                     self.record(
                         job,
                         &state,
@@ -158,7 +159,7 @@ impl Engine {
                     // attempts behind it has nothing new to deploy. This is how
                     // an interrupted self-restart looks after the daemon comes
                     // back: the checkout landed, but the success was never recorded.
-                    if !moved && state.attempts == 0 {
+                    if !updated.moved && state.attempts == 0 {
                         self.record(
                             job,
                             &state,
@@ -169,6 +170,7 @@ impl Engine {
                         );
                         return Cycle::new(Action::Skipped, Some(sha));
                     }
+                    checked_out_head = Some(updated.head);
                 }
                 Err(message) => {
                     state.attempts += 1;
@@ -196,8 +198,12 @@ impl Engine {
         // checkout itself, and the point of recording it is to say what the run
         // started from. Only a success claims work is done, and a job with
         // sync: "run" can sit far behind the remote, so sha alone overstates what
-        // was deployed.
-        let head = crate::checkout::head(job);
+        // was deployed. A checkout just told us what it left HEAD at, so asking
+        // git again would only repeat that answer.
+        let head = match checked_out_head {
+            Some(head) => Some(head),
+            None => crate::checkout::head(job),
+        };
         let report = match self.runner.run(job, &sha, &self.log_dir) {
             Ok(report) => report,
             Err(e) => {
@@ -707,7 +713,7 @@ mod tests {
             other => panic!("expected a sha, got {:?}", other),
         };
         assert!(
-            crate::checkout::update(&job, &sha, false).expect("checkout"),
+            crate::checkout::update(&job, &sha, false).expect("checkout").moved,
             "the directory moves to the tip first"
         );
 

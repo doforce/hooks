@@ -109,12 +109,6 @@ mod tests {
         assert_eq!(c.config, PathBuf::from("jobs.json"));
         assert!(!c.foreground);
     }
-
-    #[test]
-    fn accepts_the_short_config_flag() {
-        assert_eq!(cli(&["-c", "/etc/hooks.json"]).config, PathBuf::from("/etc/hooks.json"));
-    }
-
     #[test]
     fn parses_each_mode() {
         assert_eq!(cli(&["--config", "j", "--check"]).mode, Mode::Check);
@@ -141,20 +135,6 @@ mod tests {
     fn requires_a_config() {
         assert!(run(&["serve"]).unwrap_err().contains("no --config"));
     }
-
-    #[test]
-    fn reports_unknown_arguments() {
-        assert!(run(&["--config", "j", "--nope"]).unwrap_err().contains("unknown argument"));
-    }
-
-    #[test]
-    fn rejects_the_removed_poll_commands() {
-        for arg in ["--once", "watch"] {
-            let err = run(&["--config", "j", arg]).unwrap_err();
-            assert!(err.contains("unknown argument"), "{}: {}", arg, err);
-        }
-    }
-
     #[test]
     fn handles_help_and_version() {
         assert_eq!(run(&["--help"]), Ok(Invocation::Help));

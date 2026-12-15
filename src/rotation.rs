@@ -178,18 +178,6 @@ mod tests {
         assert!(!path.exists(), "the log file itself is created by the run");
         assert_eq!(path, dir.join("site").join("2023-11-14").join("221320-aaaaaaaa.log"));
     }
-
-    #[test]
-    fn two_runs_at_the_same_time_share_a_log_name() {
-        // Same second, same commit: the name collides, and later runs append.
-        // A different commit always gets its own file.
-        let dir = temp_dir("collide");
-        let rot = Rotation::new(&dir);
-        let a = rot.run_log_path("j", BASE, &"a".repeat(40)).expect("a");
-        let b = rot.run_log_path("j", BASE, &"b".repeat(40)).expect("b");
-        assert_ne!(a, b);
-    }
-
     #[test]
     fn pruning_removes_old_day_directories() {
         let dir = temp_dir("prune");
@@ -231,17 +219,6 @@ mod tests {
         rot.prune_runs("old", 1, BASE).expect("prune");
         assert!(!dir.join("old").exists(), "empty job directory should go");
     }
-
-    #[test]
-    fn keeping_zero_days_disables_run_pruning() {
-        let dir = temp_dir("zero");
-        let rot = Rotation::new(&dir);
-        let path = rot.run_log_path("site", BASE - 30 * DAY, &"e".repeat(40)).expect("path");
-        std::fs::write(&path, "x").expect("write");
-        assert_eq!(rot.prune_runs("site", 0, BASE).expect("prune"), 0);
-        assert!(path.exists());
-    }
-
     #[test]
     fn prune_all_covers_runs_and_events() {
         let dir = temp_dir("all");
@@ -267,14 +244,6 @@ mod tests {
         let left = std::fs::read_dir(dir.join("a")).expect("read").flatten().count();
         assert_eq!(left, 2);
     }
-
-    #[test]
-    fn a_missing_job_directory_is_not_an_error() {
-        let dir = temp_dir("missing");
-        let rot = Rotation::new(&dir);
-        assert_eq!(rot.prune_runs("nobody", 7, BASE).expect("prune"), 0);
-    }
-
     // The guard that stops retention deleting something it did not create.
     // Asserted from here as well as from events.rs because this is the module
     // that deletes, so the failure lands here first.

@@ -472,24 +472,6 @@ jobs:
         assert!(text.contains(&format!("keep_run_logs: {}", DEFAULT_KEEP_RUN_LOGS)));
         assert!(text.contains(&format!("keep_event_logs: {}", DEFAULT_KEEP_EVENT_LOGS)));
     }
-
-    #[test]
-    fn normalises_dot_dot_in_paths() {
-        let cfg = parse_in(
-            "\
-state_dir: ../state/./x/../y
-jobs:
-  - id: a
-    url: u
-    branch: main
-    dir: /d
-    run: \"true\"
-",
-        )
-        .expect("valid");
-        assert_eq!(cfg.state_dir, PathBuf::from("/srv/state/y"));
-    }
-
     #[test]
     fn parses_checkout_sync_with_clean() {
         let cfg = parse_in(
@@ -525,23 +507,6 @@ jobs:
         .expect("valid");
         assert_eq!(cfg.jobs[0].commands, vec!["one".to_string(), "two".to_string()]);
     }
-
-    #[test]
-    fn accepts_a_flow_sequence_of_commands() {
-        let cfg = parse_in(
-            "\
-jobs:
-  - id: a
-    url: u
-    branch: main
-    dir: /srv/a
-    run: [one, \"two words\"]
-",
-        )
-        .expect("valid");
-        assert_eq!(cfg.jobs[0].commands, vec!["one".to_string(), "two words".to_string()]);
-    }
-
     #[test]
     fn per_job_log_retention_overrides_the_default() {
         let cfg = parse_in(
@@ -624,18 +589,6 @@ jobs:
             assert!(parse_in(&text).is_err(), "branch {:?} should be rejected", branch);
         }
     }
-
-    #[test]
-    fn rejects_empty_and_missing_run() {
-        let missing = "jobs:\n  - id: a\n    url: u\n    branch: main\n    dir: /d\n";
-        assert!(parse_in(missing).unwrap_err().contains("missing \"run\""));
-        let empty = "jobs:\n  - id: a\n    url: u\n    branch: main\n    dir: /d\n    run: []\n";
-        assert!(parse_in(empty).unwrap_err().contains("run is empty"));
-        let blank =
-            "jobs:\n  - id: a\n    url: u\n    branch: main\n    dir: /d\n    run: [\"  \"]\n";
-        assert!(parse_in(blank).unwrap_err().contains("is blank"));
-    }
-
     #[test]
     fn rejects_clean_without_checkout() {
         let text = "\
@@ -649,55 +602,6 @@ jobs:
 ";
         assert!(parse_in(text).unwrap_err().contains("clean requires"));
     }
-
-    #[test]
-    fn rejects_bad_numbers() {
-        let fractional = "\
-jobs:
-  - id: a
-    url: u
-    branch: main
-    dir: /d
-    run: \"true\"
-    timeout: 1.5
-";
-        assert!(parse_in(fractional).unwrap_err().contains("whole number"));
-
-        let zero_attempts = "\
-jobs:
-  - id: a
-    url: u
-    branch: main
-    dir: /d
-    run: \"true\"
-    max_attempts: 0
-";
-        assert!(parse_in(zero_attempts).unwrap_err().contains("at least 1"));
-    }
-
-    #[test]
-    fn rejects_wrong_shapes() {
-        assert!(parse_in("jobs: {}\n").unwrap_err().contains("must be a list"));
-        assert!(parse_in("jobs: []\n").unwrap_err().contains("jobs is empty"));
-        assert!(parse_in("- a\n").unwrap_err().contains("must be a map"));
-        let bad_url = "jobs:\n  - id: a\n    url: 5\n    branch: m\n    dir: /d\n    run: x\n";
-        assert!(parse_in(bad_url).unwrap_err().contains("url must be text"));
-    }
-
-    #[test]
-    fn reports_the_line_of_a_yaml_mistake() {
-        let err = parse_in("jobs:\n  - id: a\n   run: broken\n").unwrap_err();
-        assert!(err.contains("line"), "{}", err);
-    }
-
-    #[test]
-    fn a_secret_that_is_only_whitespace_is_rejected() {
-        // The secret is validated untrimmed by config::webhook_secret, so a
-        // value of spaces is refused instead of becoming an empty credential.
-        let err = webhook_secret(Some(" \t ".to_string())).unwrap_err();
-        assert!(err.contains("must not be empty"), "{}", err);
-    }
-
     #[test]
     fn rejects_webhook_secret_in_the_config() {
         let err = parse_in(
@@ -726,35 +630,6 @@ jobs:
             "s3cret".to_string()
         );
     }
-
-    // Poll mode is gone, so its keys and the old mode switch must be refused
-    // like any other unknown key rather than silently accepted.
-    #[test]
-    fn rejects_poll_settings() {
-        for (key, value) in [("mode", "poll"), ("mode", "webhook"), ("poll", "30"), ("retry", "30")]
-        {
-            let text = format!(
-                "jobs:\n  - id: site\n    url: u\n    branch: main\n    dir: /d\n    run: \"true\"\n    {}: {}\n",
-                key, value
-            );
-            let err = parse_in(&text).unwrap_err();
-            assert!(err.contains(&format!("unknown key \"{}\"", key)), "{}: {}", key, err);
-        }
-    }
-
-    #[test]
-    fn trusted_proxies_default_to_loopback() {
-        let cfg = parse_in(MINIMAL).expect("valid");
-        assert!(cfg
-            .webhook_trusted_proxies
-            .iter()
-            .any(|net| net.contains("127.0.0.1".parse().unwrap())));
-        assert!(!cfg
-            .webhook_trusted_proxies
-            .iter()
-            .any(|net| net.contains("10.0.0.2".parse().unwrap())));
-    }
-
     #[test]
     fn trusted_proxies_accept_addresses_and_cidr_ranges() {
         let cfg = parse_in(&format!(

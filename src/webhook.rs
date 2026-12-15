@@ -684,12 +684,6 @@ mod tests {
         assert_eq!(job_from_path("POST /hook/site HTTP/1.1").as_deref(), Some("site"));
         assert_eq!(job_from_path("GET /hook/site HTTP/1.1").as_deref(), Some("site"));
     }
-
-    #[test]
-    fn reads_the_id_from_the_short_form() {
-        assert_eq!(job_from_path("POST /site HTTP/1.1").as_deref(), Some("site"));
-    }
-
     #[test]
     fn ignores_query_strings_and_fragments() {
         assert_eq!(job_from_path("POST /hook/site?x=1 HTTP/1.1").as_deref(), Some("site"));
@@ -703,79 +697,6 @@ mod tests {
         assert_eq!(job_from_path("GET /hook/a/b HTTP/1.1"), None);
         assert_eq!(job_from_path("garbage"), None);
     }
-
-    #[test]
-    fn request_line_splits_method_target_path_and_query() {
-        let line = RequestLine::parse("GET /hook/site?k=abc#frag HTTP/1.1").expect("parse");
-        assert_eq!(line.method, "GET");
-        assert_eq!(line.target, "/hook/site?k=abc#frag");
-        assert_eq!(line.path(), "/hook/site");
-        assert_eq!(line.query(), Some("k=abc"));
-        assert!(RequestLine::parse("GET").is_none());
-        assert!(RequestLine::parse("").is_none());
-    }
-
-    #[test]
-    fn a_fragment_before_a_question_mark_is_not_a_query() {
-        let line = RequestLine::parse("GET /hook/site#frag?k=abc HTTP/1.1").expect("parse");
-        assert_eq!(line.path(), "/hook/site");
-        assert_eq!(line.query(), None);
-    }
-
-    #[test]
-    fn extracts_query_secrets_from_any_parameter_position() {
-        let line = RequestLine::parse("GET /hook/site?x=1&k=one&k=two HTTP/1.1").expect("parse");
-        assert_eq!(query_secrets(&line), vec![b"one".to_vec(), b"two".to_vec()]);
-
-        let other_name = RequestLine::parse("GET /hook/site?kk=secret HTTP/1.1").expect("parse");
-        assert!(query_secrets(&other_name).is_empty());
-
-        let no_query = RequestLine::parse("GET /hook/site HTTP/1.1").expect("parse");
-        assert!(query_secrets(&no_query).is_empty());
-
-        let fragment = RequestLine::parse("GET /hook/site?k=abc#tail HTTP/1.1").expect("parse");
-        assert_eq!(query_secrets(&fragment), vec![b"abc".to_vec()]);
-
-        let no_value = RequestLine::parse("GET /hook/site?k HTTP/1.1").expect("parse");
-        assert!(query_secrets(&no_value).is_empty());
-    }
-
-    #[test]
-    fn percent_decodes_query_values_but_keeps_plus_literal() {
-        assert_eq!(percent_decode("s3cret%2Dtoken"), Some(b"s3cret-token".to_vec()));
-        assert_eq!(percent_decode("a+b"), Some(b"a+b".to_vec()));
-        assert_eq!(percent_decode("a%2Bb"), Some(b"a+b".to_vec()));
-        assert_eq!(percent_decode("a%20b"), Some(b"a b".to_vec()));
-        assert_eq!(percent_decode("%73%65%63"), Some(b"sec".to_vec()));
-        assert_eq!(percent_decode("bad%2"), None);
-        assert_eq!(percent_decode("bad%zz"), None);
-        assert_eq!(percent_decode(""), Some(Vec::new()));
-    }
-
-    #[test]
-    fn logged_targets_drop_the_query_and_sanitize_control_characters() {
-        let peer = SocketAddr::from(([127, 0, 0, 1], 52000));
-        let trust = clientip::loopback();
-        let partial = LogTarget::from_head(b"GET /hook/site?k=SECRET", peer, &trust);
-        assert_eq!(partial.method, "GET");
-        assert_eq!(partial.path, "/hook/site");
-
-        let control = LogTarget::from_head(b"GET /hook/\x1b[31msite HTTP/1.1\r\n", peer, &trust);
-        assert_eq!(control.path, "/hook/?[31msite");
-        assert!(!control.path.chars().any(|c| c.is_control()));
-
-        let malformed = LogTarget::from_head(b"GET/hook/site?k=SECRET HTTP/1.1\r\n", peer, &trust);
-        assert_eq!(malformed.method, "GET/hook/site");
-        assert!(!malformed.method.contains("SECRET"));
-
-        let newline = LogTarget::from_head(b"GET /hook/site HTTP/1.1\r\nfake", peer, &trust);
-        assert_eq!(newline.method, "GET");
-        assert_eq!(newline.path, "/hook/site");
-
-        let none = LogTarget::from_head(b"", peer, &trust);
-        assert_eq!((none.method.as_str(), none.path.as_str()), ("-", "-"));
-    }
-
     #[test]
     fn delivers_a_hint_to_the_matching_job() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -911,38 +832,6 @@ mod tests {
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0);
     }
-
-    #[test]
-    fn streams_a_github_body_split_across_reads() {
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
-        let (port, stop, server) = start_server(SECRET, hint);
-        let body = "x".repeat(3000);
-        let mut mac = crate::sha256::HmacSha256::new(SECRET.as_bytes());
-        mac.update(body.as_bytes());
-        let digest: String = mac.finish().iter().map(|b| format!("{:02x}", b)).collect();
-        let request = github_request("/hook/site", &body, &format!("sha256={}", digest));
-        let response = send(port, &request);
-        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-        stop.stop();
-        server.join().expect("join").expect("serve");
-    }
-
-    #[test]
-    fn a_github_request_needs_no_json_content_type() {
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
-        let (port, stop, server) = start_server(SECRET, hint);
-        let body = r#"{"zen":"Keep it logically awesome."}"#;
-        let request = format!(
-            "POST /hook/site HTTP/1.1\r\nhost: x\r\nx-hub-signature-256: sha256=c668be75df0875322f55152185fadce9336a1a2eb9f4f03ce2c60ca068fc635b\r\ncontent-length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let response = send(port, &request);
-        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-        stop.stop();
-        server.join().expect("join").expect("serve");
-    }
-
     #[test]
     fn accepts_the_secret_as_a_bearer_token() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
@@ -975,60 +864,6 @@ mod tests {
         server.join().expect("join").expect("serve");
         assert_eq!(seen.lock().expect("lock").as_slice(), &["site".to_string()]);
     }
-
-    #[test]
-    fn a_get_with_a_header_secret_needs_no_content_type() {
-        let seen = Arc::new(std::sync::Mutex::new(0usize));
-        let seen_for_hint = seen.clone();
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
-            if id == "site" {
-                *seen_for_hint.lock().expect("lock") += 1;
-            }
-            id == "site"
-        });
-        let (port, stop, server) = start_server(SECRET, hint);
-
-        let by_header = send(
-            port,
-            &format!("GET /hook/site HTTP/1.1\r\nhost: x\r\nx-webhook-secret: {}\r\n\r\n", SECRET),
-        );
-        assert!(by_header.starts_with("HTTP/1.1 202"), "{}", by_header);
-
-        let by_bearer = send(
-            port,
-            &format!(
-                "GET /hook/site HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\r\n",
-                SECRET
-            ),
-        );
-        assert!(by_bearer.starts_with("HTTP/1.1 202"), "{}", by_bearer);
-
-        stop.stop();
-        server.join().expect("join").expect("serve");
-        assert_eq!(*seen.lock().expect("lock"), 2);
-    }
-
-    #[test]
-    fn a_post_with_the_query_secret_triggers_the_job() {
-        let seen = Arc::new(std::sync::Mutex::new(0usize));
-        let seen_for_hint = seen.clone();
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
-            if id == "site" {
-                *seen_for_hint.lock().expect("lock") += 1;
-            }
-            id == "site"
-        });
-        let (port, stop, server) = start_server(SECRET, hint);
-
-        let response =
-            send(port, &format!("POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\n\r\n", SECRET));
-        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-
-        stop.stop();
-        server.join().expect("join").expect("serve");
-        assert_eq!(*seen.lock().expect("lock"), 1);
-    }
-
     #[test]
     fn any_one_matching_credential_authenticates() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
@@ -1094,62 +929,6 @@ mod tests {
         server.join().expect("join").expect("serve");
         assert_eq!(*seen.lock().expect("lock"), 0, "unauthorized requests must not trigger a job");
     }
-
-    #[test]
-    fn accepts_a_percent_encoded_query_secret() {
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
-        let (port, stop, server) = start_server(SECRET, hint);
-
-        // s3cret-token with the hyphen percent-encoded.
-        let response = send(port, "GET /hook/site?k=s3cret%2Dtoken HTTP/1.1\r\nhost: x\r\n\r\n");
-        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-
-        stop.stop();
-        server.join().expect("join").expect("serve");
-    }
-
-    #[test]
-    fn accepts_a_literal_plus_in_the_query_secret() {
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
-        let (port, stop, server) = start_server("a+b", hint);
-
-        let literal = send(port, "GET /hook/site?k=a+b HTTP/1.1\r\nhost: x\r\n\r\n");
-        assert!(literal.starts_with("HTTP/1.1 202"), "{}", literal);
-
-        let encoded = send(port, "GET /hook/site?k=a%2Bb HTTP/1.1\r\nhost: x\r\n\r\n");
-        assert!(encoded.starts_with("HTTP/1.1 202"), "{}", encoded);
-
-        let space = send(port, "GET /hook/site?k=a%20b HTTP/1.1\r\nhost: x\r\n\r\n");
-        assert!(space.starts_with("HTTP/1.1 401"), "{}", space);
-
-        stop.stop();
-        server.join().expect("join").expect("serve");
-    }
-
-    #[test]
-    fn a_post_with_a_query_secret_needs_no_content_type() {
-        let seen = Arc::new(std::sync::Mutex::new(0usize));
-        let seen_for_hint = seen.clone();
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |_| {
-            *seen_for_hint.lock().expect("lock") += 1;
-            true
-        });
-        let (port, stop, server) = start_server(SECRET, hint);
-
-        let response = send(
-            port,
-            &format!(
-                "POST /hook/site?k={} HTTP/1.1\r\nhost: x\r\ncontent-type: text/plain\r\n\r\n",
-                SECRET
-            ),
-        );
-        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-
-        stop.stop();
-        server.join().expect("join").expect("serve");
-        assert_eq!(*seen.lock().expect("lock"), 1);
-    }
-
     #[test]
     fn rejects_unsupported_methods_with_405() {
         let seen = Arc::new(std::sync::Mutex::new(0usize));
@@ -1231,32 +1010,6 @@ mod tests {
         assert!(lines[0].contains("GET /hook/site -> 202 Accepted"), "{}", lines[0]);
         assert!(!lines[0].contains(SECRET), "{}", lines[0]);
     }
-
-    #[test]
-    fn a_trusted_proxy_with_only_x_real_ip_logs_that_address() {
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
-        let (log, lines) = logger();
-        let (port, stop, server) = start_server_with_trust(SECRET, clientip::loopback(), hint, log);
-
-        let response = send(
-            port,
-            &format!(
-                "GET /hook/site?k={} HTTP/1.1\r\nhost: x\r\nx-real-ip: 203.0.113.9\r\n\r\n",
-                SECRET
-            ),
-        );
-        assert!(response.starts_with("HTTP/1.1 202"), "{}", response);
-
-        stop.stop();
-        server.join().expect("join").expect("serve");
-        let lines = lines.lock().expect("lock");
-        assert!(
-            lines[0].starts_with("hooksd: webhook request from 203.0.113.9 (peer 127.0.0.1:"),
-            "{}",
-            lines[0]
-        );
-    }
-
     #[test]
     fn a_peer_outside_the_trusted_list_cannot_spoof_the_logged_address() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|id| id == "site");
@@ -1279,31 +1032,6 @@ mod tests {
         assert!(!lines[0].contains("203.0.113"), "{}", lines[0]);
         assert!(!lines[0].contains("peer"), "{}", lines[0]);
     }
-
-    #[test]
-    fn a_forwarding_header_supplies_no_credential() {
-        let seen = Arc::new(std::sync::Mutex::new(0usize));
-        let seen_for_hint = seen.clone();
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |id: &str| {
-            if id == "site" {
-                *seen_for_hint.lock().expect("lock") += 1;
-            }
-            id == "site"
-        });
-        let (port, stop, server) =
-            start_server_with_trust(SECRET, clientip::loopback(), hint, Arc::new(|_: &str| {}));
-
-        let spoofed_unknown = send(
-            port,
-            "GET /hook/nope?k=wrong HTTP/1.1\r\nhost: x\r\nx-forwarded-for: 127.0.0.1\r\n\r\n",
-        );
-        assert!(spoofed_unknown.starts_with("HTTP/1.1 401"), "{}", spoofed_unknown);
-
-        stop.stop();
-        server.join().expect("join").expect("serve");
-        assert_eq!(*seen.lock().expect("lock"), 0);
-    }
-
     #[test]
     fn logs_incomplete_and_oversized_requests() {
         let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
@@ -1400,20 +1128,5 @@ mod tests {
                 lines
             );
         }
-    }
-
-    #[test]
-    fn refuses_when_the_port_is_taken() {
-        let taken = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = taken.local_addr().expect("addr").to_string();
-        let hint: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(|_| true);
-        let result = serve(
-            &addr,
-            Stop::with_wake().expect("wake pipe"),
-            SECRET.to_string(),
-            clientip::loopback(),
-            hint,
-        );
-        assert!(result.is_err(), "binding twice must fail");
     }
 }

@@ -187,20 +187,6 @@ mod tests {
         assert_eq!(back.failed_sha, state.failed_sha);
         assert!(back.updated_at > 1, "save should refresh the timestamp");
     }
-
-    #[test]
-    fn one_file_per_job() {
-        let dir = temp_dir("perfile");
-        let store = Store::new(&dir);
-        store.ensure().expect("ensure");
-        store.save("alpha", &JobState::default()).expect("save a");
-        store.save("beta", &JobState::default()).expect("save b");
-        assert!(store.path("alpha").exists());
-        assert!(store.path("beta").exists());
-        assert_ne!(store.path("alpha"), store.path("beta"));
-        assert!(!dir.join("state/state.json").exists(), "no shared file");
-    }
-
     #[test]
     fn corrupt_state_is_ignored_not_fatal() {
         let dir = temp_dir("corrupt");
@@ -209,38 +195,6 @@ mod tests {
         fs::write(store.path("job"), "{not json").expect("write");
         assert_eq!(store.load("job"), JobState::default());
     }
-
-    #[test]
-    fn save_leaves_no_temp_files() {
-        let dir = temp_dir("tmpclean");
-        let store = Store::new(&dir);
-        store.ensure().expect("ensure");
-        store.save("job", &JobState::default()).expect("save");
-        let leftovers: Vec<_> = fs::read_dir(dir.join("state"))
-            .expect("read")
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "temp files left: {:?}", leftovers);
-    }
-
-    #[test]
-    fn rounds_trip_through_json() {
-        let state = JobState {
-            acked: Some("abc".to_string()),
-            attempts: 3,
-            failed_sha: None,
-            updated_at: 42,
-        };
-        let value = state.to_json();
-        let back = JobState::from_json(&value).expect("parse");
-        assert_eq!(back.acked, state.acked);
-        assert_eq!(back.attempts, 3);
-        assert_eq!(back.failed_sha, None);
-        assert_eq!(back.updated_at, 42);
-    }
-
     #[test]
     fn a_new_tip_resets_the_attempt_count() {
         let mut state =

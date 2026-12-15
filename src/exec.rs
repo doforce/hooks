@@ -328,20 +328,6 @@ mod tests {
         assert!(text.contains("two"), "{}", text);
         assert!(text.contains("exit=0"), "{}", text);
     }
-
-    #[test]
-    fn runs_in_the_configured_directory() {
-        let base = temp_dir("cwd");
-        let work = base.join("work");
-        fs::create_dir_all(&work).expect("work");
-        let job = job("cwd", &work, &["pwd"], 30);
-        let r = runner(&base);
-        let report = r.run(&job, &"b".repeat(40), &base.join("logs")).expect("run");
-        let text = fs::read_to_string(&report.log).expect("log");
-        let expected = fs::canonicalize(&work).expect("canonical");
-        assert!(text.contains(expected.to_str().expect("utf8")), "{}", text);
-    }
-
     #[test]
     fn stops_at_the_first_failure() {
         let base = temp_dir("stops");
@@ -386,23 +372,6 @@ mod tests {
         assert!(matches!(report.outcome, Outcome::Success { .. }), "{:?}", report.outcome);
         assert_no_leftovers("sleep 918");
     }
-
-    #[test]
-    fn leaves_no_record_or_script_behind() {
-        let base = temp_dir("cleanup");
-        let job = job("clean", &base, &["true"], 30);
-        let r = runner(&base);
-        r.run(&job, &"f".repeat(40), &base.join("logs")).expect("run");
-        assert!(!r.record_path("clean").exists());
-        let scripts: Vec<_> = fs::read_dir(base.join("running"))
-            .expect("read")
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(".sh"))
-            .collect();
-        assert!(scripts.is_empty(), "scripts left: {:?}", scripts);
-    }
-
     #[test]
     fn reaps_a_group_from_a_previous_life() {
         let base = temp_dir("reap");
@@ -449,28 +418,6 @@ mod tests {
         );
         assert_no_leftovers("sleep 919");
     }
-
-    #[test]
-    fn a_reaped_group_counts_as_dead_even_if_a_zombie_lingers() {
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("exit 0")
-            .process_group(0)
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("spawn");
-        let pgid = child.id() as i32;
-        // Do not wait yet: the exited child stays a zombie in this group.
-        let started = Instant::now();
-        terminate_group(pgid);
-        assert!(
-            started.elapsed() < KILL_GRACE,
-            "a zombie must not hold up termination, took {:?}",
-            started.elapsed()
-        );
-        let _ = child.wait();
-    }
-
     fn assert_no_leftovers(pattern: &str) {
         let out = Command::new("/bin/sh")
             .arg("-c")

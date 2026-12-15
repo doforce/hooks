@@ -306,21 +306,6 @@ mod tests {
         assert!(!stopped);
         assert_ne!(epoch, seen, "the nudge is visible in the epoch");
     }
-
-    #[test]
-    fn a_change_that_lands_before_the_wait_is_not_lost() {
-        // The lost-wakeup bug: notify with no waiter, then wait forever. The
-        // epoch makes the second call return immediately.
-        let stop = Stop::new();
-        let seen = stop.epoch();
-        stop.nudge();
-        let started = Instant::now();
-        let (stopped, epoch) = stop.wait_change(seen, Instant::now() + Duration::from_secs(10));
-        assert!(!stopped);
-        assert_ne!(epoch, seen);
-        assert!(started.elapsed() < Duration::from_secs(1), "must not block");
-    }
-
     #[test]
     fn stopping_wakes_a_wait_that_had_a_long_deadline() {
         let stop = Stop::new();

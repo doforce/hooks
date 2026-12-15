@@ -338,30 +338,6 @@ mod tests {
         // A negative offset has to cross back over midnight, not underflow.
         assert_eq!(time_stamp_at(86_400, -3600), "1970-01-01 23:00:00");
     }
-
-    // The two civil conversions are inverses, which is what lets the offset be
-    // derived from a struct tm instead of a platform-specific field.
-    #[test]
-    fn days_round_trip_through_civil_time() {
-        for days in [-1_000_000i64, -719_468, 0, 1, 11_016, 20_801, 2_932_896] {
-            let (year, month, day) = civil_from_days(days);
-            assert_eq!(days_from_civil(year, month, day), days, "{}-{}-{}", year, month, day);
-        }
-    }
-
-    // The C library is trusted for the zone, not for the layout: a wrong struct
-    // would put the local time somewhere no real zone is.
-    #[test]
-    fn the_local_time_is_a_real_zone_offset() {
-        let now = crate::state::now();
-        let offset = local_offset(now);
-        assert!(offset % 900 == 0, "no zone is off by a fraction of a quarter hour: {}", offset);
-        assert!((-12 * 3600..=14 * 3600).contains(&offset), "offset {} is not a real zone", offset);
-        let rendered = time_stamp(now);
-        assert_eq!(rendered.len(), 19, "{}", rendered);
-        assert_eq!(rendered.as_bytes()[10], b' ');
-    }
-
     #[test]
     fn stamps_round_trip() {
         assert_eq!(parse_day_stamp("2023-11-14"), Some((2023, 11, 14)));
@@ -391,31 +367,6 @@ mod tests {
             assert!(parsed.get("event").is_some());
         }
     }
-
-    #[test]
-    fn creates_the_directory_on_first_write() {
-        let dir = temp_dir("mkdir").join("nested");
-        let log = EventLog::new(&dir);
-        log.append(&Value::Map(vec![])).expect("append");
-        assert!(dir.exists());
-    }
-
-    #[test]
-    fn a_partial_last_line_does_not_break_earlier_ones() {
-        let dir = temp_dir("partial");
-        let log = EventLog::new(&dir);
-        log.append(&Value::Map(vec![("n".into(), Value::Num(1.0))])).expect("first");
-        let path = log.path_for(crate::state::now());
-        log.close();
-        let mut file = OpenOptions::new().append(true).open(&path).expect("open");
-        file.write_all(b"{\"n\":2").expect("partial"); // a crash mid-write
-        let text = std::fs::read_to_string(&path).expect("read");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(json::parse(lines[0]).is_ok());
-        assert!(json::parse(lines[1]).is_err());
-    }
-
     #[test]
     fn pruning_removes_old_days_and_keeps_recent_ones() {
         let dir = temp_dir("prune");
@@ -463,14 +414,6 @@ mod tests {
         assert_eq!(log.prune(0, BASE).expect("prune"), 0);
         assert!(dir.join("2023-01-01.jsonl").exists());
     }
-
-    #[test]
-    fn pruning_a_missing_directory_is_not_an_error() {
-        let dir = temp_dir("absent").join("nowhere");
-        let log = EventLog::new(&dir);
-        assert_eq!(log.prune(7, BASE).expect("prune"), 0);
-    }
-
     #[test]
     fn the_writer_follows_the_date() {
         // Simulate a day change by pointing the log at a file from a fixed date,

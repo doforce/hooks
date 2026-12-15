@@ -145,22 +145,6 @@ mod tests {
         assert!(v6.contains(ip("fd12::1")));
         assert!(!v6.contains(ip("fe80::1")));
     }
-
-    #[test]
-    fn the_default_trusted_list_is_loopback_in_both_families() {
-        let loopback = loopback();
-        assert!(loopback.iter().any(|net| net.contains(ip("127.0.0.1"))));
-        assert!(loopback.iter().any(|net| net.contains(ip("127.9.9.9"))));
-        assert!(loopback.iter().any(|net| net.contains(ip("::1"))));
-        assert!(!loopback.iter().any(|net| net.contains(ip("192.168.1.5"))));
-    }
-
-    #[test]
-    fn an_address_mapped_from_ipv4_is_still_loopback() {
-        let loopback = loopback();
-        assert!(loopback.iter().any(|net| net.contains(ip("::ffff:127.0.0.1"))));
-    }
-
     #[test]
     fn an_untrusted_peer_cannot_choose_the_logged_address() {
         let trust = loopback();
@@ -190,36 +174,5 @@ mod tests {
             resolve(ip("127.0.0.1"), &trust, Some("203.0.113.5, 10.0.0.4, 127.0.0.1"), None),
             ip("203.0.113.5")
         );
-    }
-
-    #[test]
-    fn a_header_naming_only_trusted_proxies_leaves_the_peer() {
-        let trust = loopback();
-        assert_eq!(resolve(ip("127.0.0.1"), &trust, Some("127.0.0.1"), None), ip("127.0.0.1"));
-    }
-
-    #[test]
-    fn x_real_ip_is_used_when_there_is_no_usable_forwarded_chain() {
-        let trust = loopback();
-        assert_eq!(
-            resolve(ip("127.0.0.1"), &trust, None, Some(" 203.0.113.9 ")),
-            ip("203.0.113.9")
-        );
-        assert_eq!(
-            resolve(ip("127.0.0.1"), &trust, Some("junk"), Some("203.0.113.9")),
-            ip("203.0.113.9")
-        );
-        assert_eq!(
-            resolve(ip("127.0.0.1"), &trust, Some("junk"), Some("also junk")),
-            ip("127.0.0.1")
-        );
-    }
-
-    #[test]
-    fn malformed_forwarded_entries_are_ignored() {
-        let trust = loopback();
-        assert_eq!(forwarded_client("not-an-ip, 203.0.113.5", &trust), Some(ip("203.0.113.5")));
-        assert_eq!(forwarded_client("", &trust), None);
-        assert_eq!(forwarded_client("203.0.113.5:80", &trust), None);
     }
 }

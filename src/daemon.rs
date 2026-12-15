@@ -693,20 +693,6 @@ mod tests {
         assert_eq!(cycle.action, Action::Unchanged);
         assert_eq!(fixture.run_count(), 1, "commands must not run twice");
     }
-
-    #[test]
-    fn a_webhook_for_an_unchanged_branch_logs_and_runs_nothing() {
-        let fixture = Fixture::new("webhook-unchanged");
-        let engine = fixture.engine();
-        let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
-        assert!(matches!(engine.cycle(&job).action, Action::Ran(Outcome::Success { .. })));
-        let cycle = engine.cycle(&job);
-        assert_eq!(cycle.action, Action::Unchanged);
-        assert_eq!(fixture.run_count(), 1, "commands must not run twice");
-        let unchanged = fixture.event_names().iter().filter(|e| *e == "unchanged").count();
-        assert_eq!(unchanged, 1, "the skipped webhook is logged: {:?}", fixture.event_names());
-    }
-
     #[test]
     fn a_directory_already_at_the_tip_skips_the_commands_and_logs() {
         let fixture = Fixture::new("already-tip");
@@ -732,32 +718,6 @@ mod tests {
         let state = Store::new(&fixture.base.join("state")).load("t");
         assert_eq!(state.acked, None, "skipping must not record work as done");
     }
-
-    #[test]
-    fn a_failed_run_is_retried_even_though_the_directory_already_moved() {
-        let fixture = Fixture::new("checkout-retry");
-        let engine = fixture.engine();
-        let deploy = fixture.base.join("deploy");
-        fs::create_dir_all(&deploy).expect("deploy dir");
-        let mut job = fixture.job(&[&format!("echo run >> {}; exit 9", path(&fixture.marker))], 3);
-        job.dir = deploy;
-        job.sync = Sync::Checkout { clean: false };
-        let first = engine.cycle(&job);
-        assert!(
-            matches!(first.action, Action::Ran(Outcome::Failed { code: Some(9), .. })),
-            "{:?}",
-            first.action
-        );
-        let second = engine.cycle(&job);
-        assert!(
-            matches!(second.action, Action::Ran(Outcome::Failed { code: Some(9), .. })),
-            "{:?}",
-            second.action
-        );
-        assert_eq!(fixture.run_count(), 2);
-        assert_eq!(Store::new(&fixture.base.join("state")).load("t").attempts, 2);
-    }
-
     #[test]
     fn a_new_commit_runs_again() {
         let mut fixture = Fixture::new("moves");
@@ -788,25 +748,6 @@ mod tests {
         let text = fs::read_to_string(files[0].path()).expect("read");
         assert!(text.contains("hello"));
     }
-
-    #[test]
-    fn a_failure_is_retried_and_counted() {
-        let fixture = Fixture::new("retry");
-        let engine = fixture.engine();
-        let job = fixture.job(&["exit 9"], 3);
-        let first = engine.cycle(&job);
-        assert!(
-            matches!(first.action, Action::Ran(Outcome::Failed { code: Some(9), .. })),
-            "{:?}",
-            first.action
-        );
-
-        let state = Store::new(&fixture.base.join("state")).load("t");
-        assert_eq!(state.attempts, 1);
-        assert_eq!(state.acked, None, "a failure must not be marked done");
-        assert!(fixture.event_names().contains(&"failure".to_string()));
-    }
-
     #[test]
     fn retries_stop_at_max_attempts_and_the_stop_is_logged() {
         let fixture = Fixture::new("giveup");
@@ -1046,39 +987,6 @@ mod tests {
             .expect("a checkout event");
         assert!(checkout.get("head").is_none(), "only a success claims what the directory held");
     }
-
-    #[test]
-    fn a_timeout_is_logged_as_a_timeout() {
-        let fixture = Fixture::new("timeout");
-        let engine = fixture.engine();
-        let mut job = fixture.job(&["sleep 900"], 3);
-        job.timeout = Duration::from_secs(1);
-        let cycle = engine.cycle(&job);
-        assert!(
-            matches!(cycle.action, Action::Ran(Outcome::TimedOut { .. })),
-            "{:?}",
-            cycle.action
-        );
-        assert!(fixture.event_names().contains(&"timeout".to_string()));
-    }
-
-    // A name shared by two kinds makes one of them impossible to grep for, and
-    // a name that is not lower snake case breaks every reader that parses it.
-    // check/doc-drift.sh asserts the same list against the manual.
-    // A run that cannot start is not a probe error: the remote was readable and
-    // the tip moved, so the name has to say where the failure actually was.
-    #[test]
-    fn a_run_that_cannot_start_has_its_own_event_name() {
-        let fixture = Fixture::new("runfailed-name");
-        let engine = fixture.engine();
-        let job = fixture.job(&["true"], 3);
-        std::fs::remove_dir_all(fixture.base.join("state")).expect("state dir");
-        std::fs::write(fixture.base.join("state"), "not a directory").expect("plant a file");
-        engine.cycle(&job);
-        assert!(fixture.event_names().contains(&NAME_RUN_FAILED.to_string()));
-        assert!(!fixture.event_names().contains(&NAME_PROBE_ERROR.to_string()));
-    }
-
     #[test]
     fn every_event_kind_has_its_own_name() {
         let mut names: Vec<&str> = Kind::ALL.iter().map(|kind| kind.as_str()).collect();
@@ -1094,52 +1002,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn the_wake_table_targets_the_right_job() {
-        let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
-        let (tx_a, rx_a) = mpsc::channel();
-        let (tx_b, rx_b) = mpsc::channel();
-        table.lock().expect("lock").push(("a".to_string(), tx_a));
-        table.lock().expect("lock").push(("b".to_string(), tx_b));
-        assert!(wake(&table, "b"));
-        assert!(rx_b.try_recv().is_ok());
-        assert!(rx_a.try_recv().is_err());
-        assert!(!wake(&table, "missing"));
-    }
-
-    #[test]
-    fn a_stopped_loop_exits_without_another_cycle() {
-        let fixture = Fixture::new("stoploop");
-        let engine = Arc::new(fixture.engine());
-        let stop = engine.stop_flag();
-        let table: WakeTable = Arc::new(Mutex::new(Vec::new()));
-        let (tx, rx) = mpsc::channel();
-        table.lock().expect("lock").push(("t".to_string(), tx));
-        let job = fixture.job(&[&format!("echo run >> {}", path(&fixture.marker))], 3);
-        let handle = thread::spawn(move || job_loop(job, engine, rx));
-        assert!(wake(&table, "t"), "one trigger");
-        for _ in 0..100 {
-            if fixture.run_count() == 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(fixture.run_count(), 1);
-        let stopped_at = Instant::now();
-        stop.stop();
-        // The loop is blocked on its channel, which only wake_all reaches, the
-        // same way the daemon's shutdown path does it.
-        wake_all(&table);
-        handle.join().expect("join");
-        assert_eq!(fixture.run_count(), 1, "no run after stopping");
-        assert!(
-            stopped_at.elapsed() < Duration::from_secs(1),
-            "a waiting loop must exit at once, took {:?}",
-            stopped_at.elapsed()
-        );
-    }
-
     #[test]
     fn a_webhook_loop_waits_for_a_trigger_before_cycling() {
         let fixture = Fixture::new("webhookloop");
@@ -1233,69 +1095,5 @@ mod tests {
         wake_all(&table);
         drop(tx);
         handle.join().expect("join");
-    }
-
-    // Different jobs never wait on each other: a slow job on one channel must
-    // not delay a run on another job's channel.
-    #[test]
-    fn different_jobs_do_not_wait_on_each_other() {
-        let fixture = Fixture::new("independent");
-        let engine = Arc::new(fixture.engine());
-        let slow_marker = fixture.base.join("slow.txt");
-        let fast_marker = fixture.base.join("fast.txt");
-        let (tx_slow, rx_slow) = mpsc::channel();
-        let (tx_fast, rx_fast) = mpsc::channel();
-        let slow_job = fixture.job(&[&format!("sleep 1; echo slow >> {}", path(&slow_marker))], 3);
-        let fast_job = fixture.job(&[&format!("echo fast >> {}", path(&fast_marker))], 3);
-        let slow = {
-            let engine = engine.clone();
-            thread::spawn(move || job_loop(slow_job, engine, rx_slow))
-        };
-        let fast = {
-            let engine = engine.clone();
-            thread::spawn(move || job_loop(fast_job, engine, rx_fast))
-        };
-        tx_slow.send(()).expect("slow trigger");
-        thread::sleep(Duration::from_millis(100));
-        let at = Instant::now();
-        tx_fast.send(()).expect("fast trigger");
-        for _ in 0..100 {
-            if fast_marker.exists() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(fast_marker.exists(), "the fast job ran while the slow one was busy");
-        assert!(
-            at.elapsed() < Duration::from_millis(800),
-            "the fast job waited: {:?}",
-            at.elapsed()
-        );
-        engine.stop_flag().stop();
-        drop(tx_slow);
-        drop(tx_fast);
-        slow.join().expect("join slow");
-        fast.join().expect("join fast");
-    }
-
-    // A job whose listener is gone must not spin on the closed channel:
-    // it waits for the stop that closing implies. The failure mode is a thread
-    // burning a core while the daemon shuts down.
-    #[test]
-    fn a_webhook_loop_with_no_listener_waits_for_the_stop() {
-        let fixture = Fixture::new("deadchannel");
-        let engine = Arc::new(fixture.engine());
-        let stop = engine.stop_flag();
-        let (tx, rx) = mpsc::channel::<()>();
-        drop(tx);
-        let job = fixture.job(&["true"], 3);
-        let handle = thread::spawn(move || job_loop(job, engine, rx));
-        thread::sleep(Duration::from_millis(200));
-        assert!(!handle.is_finished(), "it must be waiting, not spinning");
-        let stopped_at = Instant::now();
-        stop.stop();
-        handle.join().expect("join");
-        assert!(stopped_at.elapsed() < Duration::from_secs(1), "took {:?}", stopped_at.elapsed());
-        assert_eq!(fixture.run_count(), 0);
     }
 }

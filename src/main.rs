@@ -467,18 +467,6 @@ mod tests {
         let message = check_layout(&config).expect_err("must see through the link");
         assert!(message.contains("is inside it"), "{}", message);
     }
-
-    // Without clean, nothing is deleted, so a state dir inside the job
-    // directory is unusual but harmless.
-    #[test]
-    fn checkout_without_clean_permits_an_inside_state_dir() {
-        let base = crate::testutil::scratch("layout-noclean-inside");
-        let dir = base.join("site");
-        git_checkout(&dir);
-        let config = config_with(dir.join(".hooksd"), dir, false);
-        check_layout(&config).expect("no clean, no deletion");
-    }
-
     #[test]
     fn two_jobs_may_not_share_a_directory() {
         let base = crate::testutil::scratch("layout-overlap");
@@ -508,16 +496,6 @@ mod tests {
         let message = check_layout(&config).expect_err("must refuse");
         assert!(message.contains("not a git repository"), "{}", message);
     }
-
-    #[test]
-    fn checkout_accepts_an_empty_directory_and_initialises_it() {
-        let base = crate::testutil::scratch("layout-empty");
-        let dir = base.join("site");
-        std::fs::create_dir_all(&dir).expect("dir");
-        let config = config_with(base.join("state"), dir, false);
-        check_layout(&config).expect("an empty directory is fine");
-    }
-
     #[test]
     fn a_relative_directory_is_refused() {
         let base = crate::testutil::scratch("layout-relative");

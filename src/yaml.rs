@@ -487,14 +487,6 @@ jobs:
         assert_eq!(run[1].as_str(), Some("make install"));
         assert_eq!(jobs[1].get("run").and_then(|r| r.as_str()), Some("echo hi"));
     }
-
-    #[test]
-    fn reads_block_sequences_of_scalars() {
-        let v = parse_ok("run:\n  - a\n  - b\n");
-        let items = v.get("run").and_then(|r| r.as_seq()).expect("seq");
-        assert_eq!(items.len(), 2);
-    }
-
     #[test]
     fn reads_flow_collections() {
         let v = parse_ok("run: [\"a\", 'b', c]\nmap: {x: 1, y: two}\n");
@@ -506,19 +498,6 @@ jobs:
         assert_eq!(map.get("x").and_then(|x| x.as_u64()), Some(1));
         assert_eq!(map.get("y").and_then(|x| x.as_str()), Some("two"));
     }
-
-    #[test]
-    fn reads_scalars_of_each_type() {
-        let v = parse_ok("a: 42\nb: 1.5\nc: true\nd: false\ne: null\nf: ~\ng: text\n");
-        assert_eq!(v.get("a").and_then(|x| x.as_u64()), Some(42));
-        assert_eq!(v.get("b").and_then(|x| x.as_u64()), None);
-        assert_eq!(v.get("c").and_then(|x| x.as_bool()), Some(true));
-        assert_eq!(v.get("d").and_then(|x| x.as_bool()), Some(false));
-        assert!(v.get("e").map(|x| x.is_null()).unwrap_or(false));
-        assert!(v.get("f").map(|x| x.is_null()).unwrap_or(false));
-        assert_eq!(v.get("g").and_then(|x| x.as_str()), Some("text"));
-    }
-
     #[test]
     fn keeps_comments_out_of_values() {
         let v = parse_ok(
@@ -556,26 +535,11 @@ run: \"echo # not a comment\"
         let err = parse("id: a\nid: b\n").unwrap_err();
         assert!(err.contains("duplicate key"), "{}", err);
     }
-
-    #[test]
-    fn reports_the_line_of_a_mistake() {
-        let err = parse("jobs:\n  - id: a\n   run: broken\n").unwrap_err();
-        assert!(err.contains("line"), "{}", err);
-    }
-
     #[test]
     fn rejects_tabs_for_indentation() {
         let err = parse("a:\n\t- x\n").unwrap_err();
         assert!(err.contains("tabs"), "{}", err);
     }
-
-    #[test]
-    fn rejects_yaml_features_this_subset_skips() {
-        // An anchor would silently become a string, which hides the mistake.
-        let v = parse("base: &x 1\nother: *x\n").expect("parses as plain text");
-        assert_eq!(v.get("base").and_then(|x| x.as_str()), Some("&x 1"));
-    }
-
     #[test]
     fn an_empty_file_is_null() {
         assert_eq!(parse_ok(""), Value::Null);

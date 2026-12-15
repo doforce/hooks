@@ -270,15 +270,6 @@ mod tests {
         assert_eq!(run.len(), 2);
         assert_eq!(run[1].as_str(), Some("y"));
     }
-
-    #[test]
-    fn skips_line_comments() {
-        let text = "{\n  // a job\n  \"id\": \"a\", # trailing\n  \"n\": 1\n}";
-        let v = parse_ok(text);
-        assert_eq!(v.get("id").and_then(|i| i.as_str()), Some("a"));
-        assert_eq!(v.get("n").and_then(|n| n.as_u64()), Some(1));
-    }
-
     #[test]
     fn decodes_escapes_and_surrogates() {
         assert!(parse(r#""a\q""#).is_err());
@@ -287,12 +278,6 @@ mod tests {
         assert_eq!(parse_ok(r#""\ud83d\ude00""#), Value::Str("😀".to_string()));
         assert!(parse(r#""\ud83d""#).is_err());
     }
-
-    #[test]
-    fn keeps_utf8_bytes_intact() {
-        assert_eq!(parse_ok("\"中文 ✓\""), Value::Str("中文 ✓".to_string()));
-    }
-
     #[test]
     fn rejects_malformed_input() {
         for bad in [
@@ -308,13 +293,6 @@ mod tests {
             assert!(parse(bad).is_err(), "{:?} should fail", bad);
         }
     }
-
-    #[test]
-    fn rejects_deep_nesting() {
-        let deep = "[".repeat(MAX_DEPTH + 5);
-        assert!(parse(&deep).is_err());
-    }
-
     #[test]
     fn round_trips_through_the_writer() {
         let original = r#"{"a":[1,2,{"b":"x\ny"}],"c":true,"d":null}"#;

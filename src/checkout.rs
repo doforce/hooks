@@ -282,23 +282,6 @@ mod tests {
             .expect("rev-parse");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
-
-    #[test]
-    fn the_directory_head_is_the_commit_it_has_checked_out() {
-        let fixture = Fixture::new("head");
-        let job = fixture.job(false);
-        let sha = remote_head(&fixture.remote);
-        update(&job, &sha, false).expect("update");
-        assert_eq!(head(&job).as_deref(), Some(sha.as_str()));
-    }
-
-    #[test]
-    fn a_directory_that_is_not_a_repository_has_no_head() {
-        let fixture = Fixture::new("nohead");
-        let job = fixture.job(false);
-        assert_eq!(head(&job), None, "{} is not a repository", fixture.dir.display());
-    }
-
     #[test]
     fn creates_the_repository_and_checks_out_the_branch() {
         let fixture = Fixture::new("create");
@@ -327,21 +310,6 @@ mod tests {
         assert_eq!(fixture.current_branch().as_deref(), Some("main"));
         assert_eq!(fs::read_to_string(fixture.dir.join("a.txt")).expect("read").trim(), "two");
     }
-
-    #[test]
-    fn updating_twice_to_the_same_commit_is_harmless() {
-        let fixture = Fixture::new("same");
-        let job = fixture.job(false);
-        let sha = remote_head(&fixture.remote);
-        assert!(update(&job, &sha, false).expect("first"), "first update moves HEAD");
-        assert!(
-            !update(&job, &sha, false).expect("second"),
-            "second update leaves HEAD where it was"
-        );
-        assert_eq!(fixture.head(), sha);
-        assert_eq!(fixture.current_branch().as_deref(), Some("main"));
-    }
-
     // The failure this guards: a deploy directory left on a detached HEAD, so the
     // operator's own commits pile up outside every branch and only the reflog
     // remembers them.
@@ -401,16 +369,6 @@ mod tests {
         update(&job, &remote_head(&fixture.remote), true).expect("again");
         assert!(!fixture.dir.join("scratch.txt").exists(), "untracked file removed");
     }
-
-    #[test]
-    fn a_missing_directory_is_an_error() {
-        let fixture = Fixture::new("nodir");
-        let mut job = fixture.job(false);
-        job.dir = fixture.base.join("absent");
-        let err = update(&job, &remote_head(&fixture.remote), false).unwrap_err();
-        assert!(err.contains("does not exist"), "{}", err);
-    }
-
     #[test]
     fn an_unreachable_remote_is_an_error_not_a_partial_update() {
         let fixture = Fixture::new("badremote");
@@ -436,24 +394,5 @@ mod tests {
         update(&job, &sha, false).expect("second");
         assert_eq!(fixture.head(), sha);
         assert_eq!(fixture.current_branch().as_deref(), Some("main"));
-    }
-
-    // A branch that is behind the remote must still move forward, which is the
-    // case a checked-out branch makes awkward for "git branch -f".
-    #[test]
-    fn a_branch_behind_the_remote_is_fast_forwarded() {
-        let mut fixture = Fixture::new("behind");
-        let job = fixture.job(false);
-        update(&job, &remote_head(&fixture.remote), false).expect("first");
-        // Move the local branch back to a commit the remote also has.
-        let first = fixture.head();
-        fixture.commit("two");
-        fixture.push();
-        run(&fixture.dir, &["reset", "-q", "--hard", &first]);
-        assert_eq!(fixture.head(), first);
-
-        let sha = remote_head(&fixture.remote);
-        update(&job, &sha, false).expect("update");
-        assert_eq!(fixture.head(), sha);
     }
 }

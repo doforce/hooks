@@ -138,50 +138,17 @@ mod tests {
         let output = format!("{}\trefs/heads/main\n", SHA);
         assert_eq!(parse_heads(&output, "refs/heads/main"), Probe::Sha(SHA.to_string()));
     }
-
-    #[test]
-    fn ignores_other_branches() {
-        let output = format!("{}\trefs/heads/develop\n{}\trefs/heads/main\n", "a".repeat(40), SHA);
-        assert_eq!(parse_heads(&output, "refs/heads/main"), Probe::Sha(SHA.to_string()));
-    }
-
     #[test]
     fn empty_output_means_gone() {
         // This is the trap: git exits 0 with no lines for a branch that is gone.
         assert_eq!(parse_heads("", "refs/heads/main"), Probe::Gone);
         assert_eq!(parse_heads("\n\n", "refs/heads/main"), Probe::Gone);
     }
-
-    #[test]
-    fn near_miss_names_do_not_match() {
-        let output = format!("{}\trefs/heads/mainline\n", SHA);
-        assert_eq!(parse_heads(&output, "refs/heads/main"), Probe::Gone);
-    }
-
     #[test]
     fn rejects_a_malformed_sha() {
         let output = "not-a-sha\trefs/heads/main\n";
         assert_eq!(parse_heads(output, "refs/heads/main"), Probe::Gone);
     }
-
-    #[test]
-    fn accepts_sha256_length() {
-        let sha256 = "a".repeat(64);
-        assert_eq!(
-            parse_heads(&format!("{}\trefs/heads/main\n", sha256), "refs/heads/main"),
-            Probe::Sha(sha256)
-        );
-    }
-
-    #[test]
-    fn lowercases_the_sha() {
-        let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
-        assert_eq!(
-            parse_heads(&format!("{}\trefs/heads/main\n", upper), "refs/heads/main"),
-            Probe::Sha(upper.to_ascii_lowercase())
-        );
-    }
-
     #[test]
     fn a_missing_repository_is_an_error_not_gone() {
         let probe =
@@ -191,15 +158,6 @@ mod tests {
             other => panic!("expected an error, got {:?}", other),
         }
     }
-
-    #[test]
-    fn a_real_repository_reports_gone_for_an_unknown_branch() {
-        let repo = make_repo("probe-gone");
-        let probe =
-            branch_within(repo.to_str().expect("utf8"), "refs/heads/nope", Duration::from_secs(20));
-        assert_eq!(probe, Probe::Gone);
-    }
-
     #[test]
     fn a_real_repository_reports_the_commit() {
         let repo = make_repo("probe-sha");

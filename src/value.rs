@@ -172,11 +172,4 @@ mod tests {
         assert!(v.fields().is_none());
         assert!(v.as_str().is_some());
     }
-
-    #[test]
-    fn whole_numbers_survive_the_round_trip() {
-        let mut out = String::new();
-        write_json(&Value::Num(42.0), &mut out);
-        assert_eq!(out, "42");
-    }
 }

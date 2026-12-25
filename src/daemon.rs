@@ -1028,6 +1028,11 @@ mod tests {
         assert_eq!(fixture.run_count(), 1, "a trigger runs one cycle");
         let stopped_at = Instant::now();
         stop.stop();
+        // A loop that finished its cycle before this stop is blocked on its
+        // channel, which stop alone cannot reach. serve_loop sends the same
+        // wake via wake_all; without it this join hangs whenever the cycle
+        // wins the race to recv().
+        tx.send(()).expect("shutdown wake");
         handle.join().expect("join");
         assert_eq!(fixture.run_count(), 1, "no run after stopping");
         assert!(

@@ -1,6 +1,6 @@
 [package]
 name = "hooksd"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 rust-version = "1.101"
 description = "Zero-dependency remote git branch watcher that runs commands when a branch moves"

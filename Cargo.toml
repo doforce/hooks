@@ -1,7 +1,8 @@
 [package]
 name = "hooksd"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
+rust-version = "1.101"
 description = "Zero-dependency remote git branch watcher that runs commands when a branch moves"
 license = "MIT"
 
@@ -10,3 +11,11 @@ name = "hooksd"
 path = "src/main.rs"
 
 [dependencies]
+
+# Sanitize absolute build paths out of the binary (privacy, reproducibility) and
+# let cargo strip it, so run.sh no longer depends on a system strip. No LTO and
+# no panic = "abort": measured on this tree LTO only shrank the binary 1-4% while
+# making the sha256 loop slower, and abort changes crash behaviour for no gain.
+[profile.release]
+trim-paths = "object"
+strip = true

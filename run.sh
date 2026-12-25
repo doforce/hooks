@@ -202,7 +202,10 @@ BUILT=target/release/$NAME
 if [ ! -x "$BUILT" ]; then
 	die "the build reported success but $BUILT is missing"
 fi
-strip "$BUILT" 2>/dev/null || true
+# No strip here: the release profile sets strip = true and trim-paths = "object",
+# so the binary cargo produced is already stripped and free of build-machine
+# paths. A second strip could only differ when cargo and the system binutils
+# disagree.
 
 # 2. Install by rename. Writing over a file that a process is executing fails
 #    with "text file busy"; a rename swaps the directory entry, so the old

@@ -21,7 +21,8 @@
 // condvar and the pipe are three views of the same event, and keeping them in
 // one object is what stops a shutdown from reaching two of the three.
 
-use std::io;
+use std::io::{self, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -36,11 +37,13 @@ struct Inner {
 pub struct Stop {
     inner: Mutex<Inner>,
     changed: Condvar,
-    // Read and write ends of the wake pipe, or -1 when this Stop was built
-    // without one. A listener blocked in poll() needs the read end; stop() needs
-    // the write end.
-    read_fd: i32,
-    write_fd: i32,
+    // Ends of the wake pipe, or None when this Stop was built without one. A
+    // listener blocked in poll() needs the read end; stop() needs the write end.
+    // std::io::pipe sets CLOEXEC itself, which is the property that matters: a
+    // job's /bin/sh must not inherit these, or a grandchild holding the write
+    // end open would keep a closed daemon's pipe alive.
+    wake_read: Option<PipeReader>,
+    wake_write: Option<PipeWriter>,
 }
 
 impl Stop {
@@ -51,40 +54,32 @@ impl Stop {
         Arc::new(Stop {
             inner: Mutex::new(Inner { stopped: false, epoch: 0 }),
             changed: Condvar::new(),
-            read_fd: -1,
-            write_fd: -1,
+            wake_read: None,
+            wake_write: None,
         })
     }
 
     // A stop that can also wake a thread blocked in poll(). One pipe per
-    // process, closed by the kernel at exit.
+    // process, closed when the last Arc<Stop> is dropped.
     pub fn with_wake() -> io::Result<Arc<Stop>> {
-        let (read_fd, write_fd) = pipe()?;
+        let (wake_read, wake_write) = io::pipe()?;
         Ok(Arc::new(Stop {
             inner: Mutex::new(Inner { stopped: false, epoch: 0 }),
             changed: Condvar::new(),
-            read_fd,
-            write_fd,
+            wake_read: Some(wake_read),
+            wake_write: Some(wake_write),
         }))
     }
 
     // The fd a poll() should watch, so a stop interrupts it. None means this
     // Stop cannot wake a poll, which is a programming error in the caller.
     pub fn wake_fd(&self) -> Option<i32> {
-        if self.read_fd >= 0 {
-            Some(self.read_fd)
-        } else {
-            None
-        }
+        self.wake_read.as_ref().map(|reader| reader.as_raw_fd())
     }
 
     // The fd the signal handler writes to. It cannot call stop() itself.
     pub fn wake_write_fd(&self) -> Option<i32> {
-        if self.write_fd >= 0 {
-            Some(self.write_fd)
-        } else {
-            None
-        }
+        self.wake_write.as_ref().map(|writer| writer.as_raw_fd())
     }
 
     pub fn stopped(&self) -> bool {
@@ -103,8 +98,12 @@ impl Stop {
         inner.epoch += 1;
         drop(inner);
         self.changed.notify_all();
-        if self.write_fd >= 0 {
-            write_byte(self.write_fd);
+        if let Some(writer) = &self.wake_write {
+            // A full pipe means a byte is already pending, which is the same
+            // message; ignoring the result keeps stop() total. &PipeWriter is
+            // Write, so a shared reference is enough.
+            let mut writer = writer;
+            let _ = writer.write(b"x");
         }
     }
 
@@ -147,8 +146,10 @@ impl Stop {
     // signal writes a byte, then stop. A Stop without a pipe never returns,
     // which is why the daemon always builds one with with_wake.
     pub fn wait_for_signal(&self) {
-        if self.read_fd >= 0 {
-            read_byte(self.read_fd);
+        if let Some(reader) = &self.wake_read {
+            let mut byte = [0u8; 1];
+            let mut reader = reader;
+            let _ = reader.read(&mut byte);
         }
         self.stop();
     }
@@ -276,22 +277,6 @@ pub fn close_fd(fd: i32) {
     }
 }
 
-const O_CLOEXEC: i32 = 0o2000000;
-
-fn pipe() -> io::Result<(i32, i32)> {
-    extern "C" {
-        fn pipe2(fds: *mut i32, flags: i32) -> i32;
-    }
-    let mut fds = [0i32; 2];
-    // O_CLOEXEC because a job's /bin/sh must not inherit these: a grandchild
-    // holding the write end open would keep a closed daemon's pipe alive.
-    let status = unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) };
-    if status != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((fds[0], fds[1]))
-}
-
 // libc names the argument void*; declaring it as byte* would shadow the
 // standard library's own write for a lint's benefit, so declare it as libc does.
 fn write_byte(fd: i32) {
@@ -302,16 +287,6 @@ fn write_byte(fd: i32) {
     // A full pipe means a byte is already pending, which is the same message.
     unsafe {
         write(fd, &BYTE as *const u8 as *const core::ffi::c_void, 1);
-    }
-}
-
-fn read_byte(fd: i32) {
-    extern "C" {
-        fn read(fd: i32, buffer: *mut core::ffi::c_void, count: usize) -> isize;
-    }
-    let mut byte = [0u8; 1];
-    unsafe {
-        read(fd, byte.as_mut_ptr() as *mut core::ffi::c_void, 1);
     }
 }
 
